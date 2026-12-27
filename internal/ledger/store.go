@@ -267,7 +267,7 @@ func (s *Store) BeginInFlight(ctx context.Context, requestID, attemptID, bootID 
 	return tx.Commit(ctx)
 }
 
-func (s *Store) Release(ctx context.Context, requestID, attemptID string) error {
+func (s *Store) Release(ctx context.Context, requestID, attemptID, clientResult string) error {
 	tx, attempt, q, err := s.lockAttempt(ctx, requestID, attemptID)
 	if err != nil {
 		return err
@@ -276,7 +276,7 @@ func (s *Store) Release(ctx context.Context, requestID, attemptID string) error 
 	if attempt.Status == StatusReleased {
 		return nil
 	}
-	if attempt.Status != StatusReserved {
+	if attempt.Status != StatusReserved && attempt.Status != StatusInFlight {
 		return ErrInvalidTransition
 	}
 	if _, err := q.ReleaseFrozen(ctx, db.ReleaseFrozenParams{ProjectID: s.projectID, FrozenTokens: attempt.ReservedTokens}); err != nil {
@@ -288,7 +288,7 @@ func (s *Store) Release(ctx context.Context, requestID, attemptID string) error 
 	if err := appendEvent(ctx, q, attemptID, StatusReleased, -attempt.ReservedTokens, 0, ""); err != nil {
 		return err
 	}
-	if err := q.UpdateClientResult(ctx, db.UpdateClientResultParams{ProjectID: s.projectID, RequestID: requestID, ClientResult: ClientFailed}); err != nil {
+	if err := q.UpdateClientResult(ctx, db.UpdateClientResultParams{ProjectID: s.projectID, RequestID: requestID, ClientResult: clientResult}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -392,23 +392,37 @@ func (s *Store) RecordProviderStreamID(ctx context.Context, attemptID, value str
 	if value == "" {
 		return nil
 	}
-	return s.queries.RecordProviderStreamID(ctx, db.RecordProviderStreamIDParams{AttemptID: attemptID, ProviderStreamID: text(value)})
+	_, err := s.queries.RecordProviderStreamID(ctx, db.RecordProviderStreamIDParams{AttemptID: attemptID, ProviderStreamID: text(value)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrEvidenceConflict
+	}
+	return err
 }
 
 func (s *Store) Get(ctx context.Context, requestID string) (View, error) {
-	row, err := s.queries.GetLedger(ctx, db.GetLedgerParams{ProjectID: s.projectID, RequestID: requestID})
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.GetLedger(ctx, db.GetLedgerParams{ProjectID: s.projectID, RequestID: requestID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return View{}, ErrNotFound
 		}
 		return View{}, err
 	}
-	events, err := s.queries.ListLedgerEvents(ctx, row.AttemptID)
+	events, err := q.ListLedgerEvents(ctx, row.AttemptID)
 	if err != nil {
 		return View{}, err
 	}
-	quota, err := s.GetQuota(ctx)
+	quotaRow, err := q.GetQuota(ctx, s.projectID)
 	if err != nil {
+		return View{}, err
+	}
+	quota := quotaValues(quotaRow.BudgetTokens, quotaRow.FrozenTokens, quotaRow.ChargedTokens, quotaRow.NetTokens)
+	if err := tx.Commit(ctx); err != nil {
 		return View{}, err
 	}
 	view := View{
@@ -443,16 +457,20 @@ func (s *Store) GetQuota(ctx context.Context) (Quota, error) {
 	if err != nil {
 		return Quota{}, err
 	}
-	available, debt := row.NetTokens, int64(0)
+	return quotaValues(row.BudgetTokens, row.FrozenTokens, row.ChargedTokens, row.NetTokens), nil
+}
+
+func quotaValues(budget, frozen, charged, netTokens int64) Quota {
+	available, debt := netTokens, int64(0)
 	if available < 0 {
 		debt = -available
 		available = 0
 	}
 	return Quota{
-		BudgetTokens: row.BudgetTokens, FrozenTokens: row.FrozenTokens,
-		ChargedTokens: row.ChargedTokens, NetTokens: row.NetTokens,
+		BudgetTokens: budget, FrozenTokens: frozen,
+		ChargedTokens: charged, NetTokens: netTokens,
 		AvailableTokens: available, DebtTokens: debt,
-	}, nil
+	}
 }
 
 func (s *Store) lockProject(ctx context.Context, q *db.Queries) error {

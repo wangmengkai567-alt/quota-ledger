@@ -129,11 +129,6 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 	}
 	delete(fields, "max_tokens")
 	fields["max_completion_tokens"] = output
-	canonical, err := json.Marshal(fields)
-	if err != nil {
-		return Request{}, fmt.Errorf("canonicalize request: %w", err)
-	}
-	digest := sha256.Sum256(canonical)
 	usageRequested := false
 	if stream {
 		streamOptions, ok := fields["stream_options"].(map[string]any)
@@ -159,6 +154,7 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 	if err != nil {
 		return Request{}, fmt.Errorf("normalize request: %w", err)
 	}
+	digest := sha256.Sum256(normalized)
 	return Request{
 		Model: model, Messages: messages, Stream: stream, EnableThinking: thinking, ThinkingSet: thinkingSet,
 		UsageRequested: usageRequested, OutputTokens: output,

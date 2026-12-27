@@ -51,7 +51,7 @@ func (s *Store) RecoverDue(ctx context.Context, reconcileWindow, finalizeGrace t
 func (s *Store) recoverAttempt(ctx context.Context, requestID, attemptID, status string, reconcileWindow time.Duration) error {
 	switch status {
 	case StatusReserved:
-		return s.Release(ctx, requestID, attemptID)
+		return s.Release(ctx, requestID, attemptID, ClientFailed)
 	case StatusInFlight:
 		return s.MarkUncertain(ctx, requestID, attemptID, ClientIncomplete, time.Now().Add(reconcileWindow))
 	case StatusUncertain:

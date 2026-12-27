@@ -5,10 +5,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"tally/internal/chat"
 	"tally/internal/config"
@@ -55,7 +59,7 @@ func TestStreamTrailerIntegration(t *testing.T) {
 			body := io.NopCloser(strings.NewReader(strings.Join(events, "\n\n") + "\n\n"))
 			response := &http.Response{Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: body}
 			downstream := newIntegrationStreamWriter()
-			if !handler.proxyStream(downstream, context.Background(), response, chat.Request{Stream: true, UsageRequested: true}, params.RequestID, params.AttemptID) {
+			if !handler.proxyStream(downstream, context.Background(), context.Background(), response, chat.Request{Stream: true, UsageRequested: true}, params.RequestID, params.AttemptID) {
 				t.Fatal("proxyStream() = false")
 			}
 			close(downstream.writes)
@@ -89,7 +93,7 @@ func TestStreamTrailerIntegration(t *testing.T) {
 		downstream := newIntegrationStreamWriter()
 		done := make(chan bool, 1)
 		go func() {
-			done <- handler.proxyStream(downstream, context.Background(), response, chat.Request{Stream: true, UsageRequested: true}, params.RequestID, params.AttemptID)
+			done <- handler.proxyStream(downstream, context.Background(), context.Background(), response, chat.Request{Stream: true, UsageRequested: true}, params.RequestID, params.AttemptID)
 		}()
 		writeEvent := func(event string) {
 			t.Helper()
@@ -131,11 +135,49 @@ func TestStreamTrailerIntegration(t *testing.T) {
 	})
 }
 
+var (
+	proxyTestDBOnce sync.Once
+	proxyTestDBURL  string
+	proxyTestDBErr  error
+)
+
 func openProxyIntegrationStore(t *testing.T) *ledger.Store {
 	t.Helper()
+	proxyTestDBOnce.Do(func() {
+		base := os.Getenv("TALLY_TEST_DATABASE_URL")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(ctx, base)
+		if err != nil {
+			proxyTestDBErr = err
+			return
+		}
+		defer conn.Close(ctx)
+		var exists bool
+		if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'tally_proxy_test')").Scan(&exists); err != nil {
+			proxyTestDBErr = err
+			return
+		}
+		if !exists {
+			if _, err := conn.Exec(ctx, "CREATE DATABASE tally_proxy_test"); err != nil {
+				proxyTestDBErr = err
+				return
+			}
+		}
+		parsed, err := url.Parse(base)
+		if err != nil {
+			proxyTestDBErr = err
+			return
+		}
+		parsed.Path = "/tally_proxy_test"
+		proxyTestDBURL = parsed.String()
+	})
+	if proxyTestDBErr != nil {
+		t.Fatalf("prepare proxy test database: %v", proxyTestDBErr)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := ledger.Open(ctx, os.Getenv("TALLY_TEST_DATABASE_URL"), "proxy-"+newRequestID(), 1000)
+	store, err := ledger.Open(ctx, proxyTestDBURL, "proxy-"+newRequestID(), 1000)
 	if err != nil {
 		t.Fatal(err)
 	}

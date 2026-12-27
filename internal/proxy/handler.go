@@ -79,6 +79,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	requestID := newRequestID()
 	w.Header().Set("X-Request-Id", requestID)
+	clientResult := func(fallback string) string {
+		if r.Context().Err() != nil {
+			return ledger.ClientDisconnected
+		}
+		return fallback
+	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), h.cfg.RequestTimeout)
 	defer cancel()
@@ -163,16 +169,28 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	}
 	requestID = admission.RequestID
 	attemptID = admission.AttemptID
+	accounted := false
+	defer func() {
+		if !accounted {
+			if err := h.uncertain(requestID, attemptID, clientResult(ledger.ClientIncomplete)); err != nil && !errors.Is(err, ledger.ErrInvalidTransition) {
+				h.logger.Error("cannot mark interrupted request uncertain", "request_id", requestID, "attempt_id", attemptID, "error", err)
+			}
+		}
+	}()
 
 	upstreamBody, err := request.UpstreamBody(model.Provider)
 	if err != nil {
-		h.release(requestID, attemptID)
+		if err := h.release(requestID, attemptID, clientResult(ledger.ClientFailed)); err == nil {
+			accounted = true
+		}
 		writeError(w, http.StatusInternalServerError, "upstream_configuration_error", "cannot adapt upstream request")
 		return
 	}
 	upstreamRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(model.BaseURL, "/")+"/chat/completions", bytes.NewReader(upstreamBody))
 	if err != nil {
-		h.release(requestID, attemptID)
+		if err := h.release(requestID, attemptID, clientResult(ledger.ClientFailed)); err == nil {
+			accounted = true
+		}
 		writeError(w, http.StatusInternalServerError, "upstream_configuration_error", "cannot create upstream request")
 		return
 	}
@@ -188,29 +206,20 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	upstreamRequest.Header.Set("User-Agent", "tally-p5/1.0")
 
 	if err := h.ledger.BeginInFlight(ctx, requestID, attemptID, h.bootID); err != nil {
-		h.release(requestID, attemptID)
-		if uncertainErr := h.uncertain(requestID, attemptID, ledger.ClientFailed); uncertainErr != nil && !errors.Is(uncertainErr, ledger.ErrInvalidTransition) {
+		if releaseErr := h.release(requestID, attemptID, clientResult(ledger.ClientFailed)); releaseErr == nil {
+			accounted = true
+		} else if uncertainErr := h.uncertain(requestID, attemptID, clientResult(ledger.ClientFailed)); uncertainErr == nil {
+			accounted = true
+		} else if !errors.Is(uncertainErr, ledger.ErrInvalidTransition) {
 			h.logger.Error("cannot close failed send permission", "request_id", requestID, "attempt_id", attemptID, "error", uncertainErr)
 		}
 		h.logger.Error("cannot acquire send permission", "request_id", requestID, "attempt_id", attemptID, "error", err)
 		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm upstream send permission")
 		return
 	}
-	accounted := false
-	defer func() {
-		if !accounted {
-			result := ledger.ClientIncomplete
-			if r.Context().Err() != nil {
-				result = ledger.ClientDisconnected
-			}
-			if err := h.uncertain(requestID, attemptID, result); err != nil {
-				h.logger.Error("cannot mark interrupted request uncertain", "request_id", requestID, "attempt_id", attemptID, "error", err)
-			}
-		}
-	}()
 
 	if !h.ledger.Ready() {
-		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err == nil {
+		if err := h.uncertain(requestID, attemptID, clientResult(ledger.ClientFailed)); err == nil {
 			accounted = true
 		}
 		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "instance is no longer ready to send upstream")
@@ -218,21 +227,29 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := h.client.Do(upstreamRequest)
 	if err != nil {
-		if r.Context().Err() == nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				if markErr := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); markErr == nil {
-					accounted = true
-					writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out")
-				} else {
-					writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
-				}
+		result := clientResult(ledger.ClientIncomplete)
+		var dialErr *net.OpError
+		if errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			if releaseErr := h.release(requestID, attemptID, result); releaseErr != nil {
+				h.logger.Error("dial-failed request release failed", "request_id", requestID, "attempt_id", attemptID, "error", releaseErr)
 			} else {
-				if markErr := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); markErr == nil {
-					accounted = true
-					writeError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request failed")
-				} else {
-					writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
-				}
+				accounted = true
+			}
+		}
+		if !accounted {
+			if markErr := h.uncertain(requestID, attemptID, result); markErr == nil {
+				accounted = true
+			}
+		}
+		if r.Context().Err() == nil {
+			var netErr net.Error
+			timeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+			if !accounted {
+				writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+			} else if timeout {
+				writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out")
+			} else {
+				writeError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request failed")
 			}
 			h.logger.Warn("upstream request failed", "request_id", requestID, "model", request.Model, "error", err)
 		}
@@ -244,7 +261,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 		h.recordProviderRequestID(attemptID, upstreamID)
 	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
-		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+		if err := h.release(requestID, attemptID, clientResult(ledger.ClientFailed)); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
 			return
 		}
@@ -253,7 +270,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+		if response.StatusCode >= 400 && response.StatusCode < 500 {
+			if err := h.release(requestID, attemptID, clientResult(ledger.ClientFailed)); err != nil {
+				writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+				return
+			}
+		} else if err := h.uncertain(requestID, attemptID, clientResult(ledger.ClientFailed)); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
 			return
 		}
@@ -262,7 +284,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Stream {
-		accounted = h.proxyStream(w, ctx, response, request, requestID, attemptID)
+		accounted = h.proxyStream(w, ctx, r.Context(), response, request, requestID, attemptID)
 	} else {
 		accounted = h.proxyJSON(w, ctx, r.Context(), response, requestID, attemptID)
 	}
@@ -325,7 +347,7 @@ type pendingEvent struct {
 	hasUsage bool
 }
 
-func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, response *http.Response, request chat.Request, requestID, attemptID string) bool {
+func (h *Handler) proxyStream(w http.ResponseWriter, ctx, clientCtx context.Context, response *http.Response, request chat.Request, requestID, attemptID string) bool {
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "text/event-stream" {
 		return h.rejectWithUncertain(w, requestID, attemptID, "upstream did not return an SSE stream")
@@ -347,6 +369,7 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 	holding := false
 	invalidTail := false
 	disconnected := false
+	lastStreamID := ""
 	pending := make([]pendingEvent, 0, 2)
 	for scanner.Scan() {
 		raw := bytes.Clone(scanner.Bytes())
@@ -367,7 +390,11 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 				Usage json.RawMessage `json:"usage"`
 			}
 			if json.Unmarshal([]byte(data), &envelope) == nil {
-				h.recordProviderStreamID(attemptID, envelope.ID)
+				if envelope.ID != "" && envelope.ID != lastStreamID {
+					if err := h.recordProviderStreamID(attemptID, envelope.ID); err == nil || errors.Is(err, ledger.ErrEvidenceConflict) {
+						lastStreamID = envelope.ID
+					}
+				}
 				parsed, present, valid := parseUsage(envelope.Usage)
 				if present {
 					item.hasUsage = true
@@ -418,8 +445,8 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		h.logger.Warn("upstream stream ended abnormally", "request_id", requestID, "error", err)
 	}
-	if ctx.Err() != nil {
-		disconnected = disconnected || ctx.Err() == context.Canceled
+	if clientCtx.Err() != nil {
+		disconnected = true
 	}
 	if usage != nil && !usageInvalid {
 		if err := h.settle(requestID, attemptID, *usage); err != nil {
@@ -464,7 +491,7 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 	if writeFailed || !sawDone || invalidTail {
 		result = ledger.ClientIncomplete
 	}
-	if disconnected || ctx.Err() == context.Canceled {
+	if disconnected || clientCtx.Err() != nil {
 		result = ledger.ClientDisconnected
 	}
 	h.setClientResult(requestID, result)
@@ -523,12 +550,14 @@ func (h *Handler) uncertain(requestID, attemptID, result string) error {
 	return h.ledger.MarkUncertain(ctx, requestID, attemptID, result, time.Now().Add(h.cfg.ReconcileWindow))
 }
 
-func (h *Handler) release(requestID, attemptID string) {
+func (h *Handler) release(requestID, attemptID, clientResult string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
 	defer cancel()
-	if err := h.ledger.Release(ctx, requestID, attemptID); err != nil {
+	if err := h.ledger.Release(ctx, requestID, attemptID, clientResult); err != nil {
 		h.logger.Error("reservation release failed", "request_id", requestID, "attempt_id", attemptID, "error", err)
+		return err
 	}
+	return nil
 }
 
 func (h *Handler) setClientResult(requestID, result string) {
@@ -547,15 +576,17 @@ func (h *Handler) recordProviderRequestID(attemptID, value string) {
 	}
 }
 
-func (h *Handler) recordProviderStreamID(attemptID, value string) {
+func (h *Handler) recordProviderStreamID(attemptID, value string) error {
 	if value == "" {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
 	defer cancel()
 	if err := h.ledger.RecordProviderStreamID(ctx, attemptID, value); err != nil {
 		h.logger.Warn("provider stream ID save failed", "attempt_id", attemptID, "error", err)
+		return err
 	}
+	return nil
 }
 
 func (h *Handler) writeStreamAccountingError(w http.ResponseWriter, controller *http.ResponseController, requestID string) {

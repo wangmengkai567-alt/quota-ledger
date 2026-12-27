@@ -751,10 +751,11 @@ func (q *Queries) RecordProviderRequestID(ctx context.Context, arg RecordProvide
 	return attempt_id, err
 }
 
-const recordProviderStreamID = `-- name: RecordProviderStreamID :exec
+const recordProviderStreamID = `-- name: RecordProviderStreamID :one
 UPDATE request_attempt
 SET provider_stream_id = $2, updated_at = now()
 WHERE attempt_id = $1 AND (provider_stream_id IS NULL OR provider_stream_id = $2)
+RETURNING attempt_id
 `
 
 type RecordProviderStreamIDParams struct {
@@ -762,15 +763,17 @@ type RecordProviderStreamIDParams struct {
 	ProviderStreamID pgtype.Text `json:"provider_stream_id"`
 }
 
-func (q *Queries) RecordProviderStreamID(ctx context.Context, arg RecordProviderStreamIDParams) error {
-	_, err := q.db.Exec(ctx, recordProviderStreamID, arg.AttemptID, arg.ProviderStreamID)
-	return err
+func (q *Queries) RecordProviderStreamID(ctx context.Context, arg RecordProviderStreamIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, recordProviderStreamID, arg.AttemptID, arg.ProviderStreamID)
+	var attempt_id string
+	err := row.Scan(&attempt_id)
+	return attempt_id, err
 }
 
 const releaseAttempt = `-- name: ReleaseAttempt :one
 UPDATE request_attempt
 SET status = 'RELEASED', updated_at = now()
-WHERE attempt_id = $1 AND status = 'RESERVED'
+WHERE attempt_id = $1 AND status IN ('RESERVED', 'IN_FLIGHT')
 RETURNING attempt_id
 `
 

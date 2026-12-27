@@ -27,6 +27,48 @@ func TestPostgreSQLIntegration(t *testing.T) {
 	t.Run("late evidence adjustments", testLateEvidenceAdjustments(databaseURL))
 	t.Run("recovery evidence race", testRecoveryEvidenceRace(databaseURL))
 	t.Run("instance lock", testInstanceLock(databaseURL))
+	t.Run("in-flight release and stream ID conflict", testInFlightReleaseAndStreamID(databaseURL))
+}
+
+func testInFlightReleaseAndStreamID(databaseURL string) func(*testing.T) {
+	return func(t *testing.T) {
+		store := openIntegrationStore(t, databaseURL, newIntegrationProject(), 1000)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		params := integrationReserveParams(store, "in-flight-release", 100)
+		if _, err := store.Reserve(ctx, params); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.BeginInFlight(ctx, params.RequestID, params.AttemptID, store.BootID()); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Release(ctx, params.RequestID, params.AttemptID, ClientFailed); err != nil {
+			t.Fatalf("Release(IN_FLIGHT) error: %v", err)
+		}
+		if err := store.Release(ctx, params.RequestID, params.AttemptID, ClientFailed); err != nil {
+			t.Fatalf("repeated Release error: %v", err)
+		}
+		if err := store.Settle(ctx, params.RequestID, params.AttemptID, Usage{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}); !errors.Is(err, ErrInvalidTransition) {
+			t.Fatalf("Settle after Release error = %v, want ErrInvalidTransition", err)
+		}
+		if err := store.MarkUncertain(ctx, params.RequestID, params.AttemptID, ClientIncomplete, time.Now().Add(time.Hour)); !errors.Is(err, ErrInvalidTransition) {
+			t.Fatalf("MarkUncertain after Release error = %v, want ErrInvalidTransition", err)
+		}
+		assertAttemptStatus(t, ctx, store, params.RequestID, StatusReleased)
+		assertQuota(t, ctx, store, Quota{BudgetTokens: 1000, FrozenTokens: 0, ChargedTokens: 0, NetTokens: 1000, AvailableTokens: 1000})
+
+		if err := store.RecordProviderStreamID(ctx, params.AttemptID, "stream-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordProviderStreamID(ctx, params.AttemptID, "stream-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordProviderStreamID(ctx, params.AttemptID, "stream-2"); !errors.Is(err, ErrEvidenceConflict) {
+			t.Fatalf("conflicting stream ID error = %v, want ErrEvidenceConflict", err)
+		}
+		assertLedgerInvariant(t, ctx, store)
+	}
 }
 
 func testConcurrentReservations(databaseURL string) func(*testing.T) {

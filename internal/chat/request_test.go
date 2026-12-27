@@ -1,7 +1,9 @@
 package chat
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -129,6 +131,35 @@ func TestParseRejectsInvalidRequests(t *testing.T) {
 				t.Fatal("Parse() error = nil, want rejection")
 			}
 		})
+	}
+}
+
+func TestParseDigestUsesFinalNormalizedBody(t *testing.T) {
+	t.Parallel()
+
+	bodies := []string{
+		`{"model":"mock-qwen","messages":[{"role":"user","content":"hello"}]}`,
+		`{"model":"mock-qwen","messages":[{"role":"user","content":"hello"}],"stream_options":{"include_usage":true}}`,
+		`{"model":"mock-qwen","messages":[{"role":"user","content":"hello"}],"stream_options":{"custom":1}}`,
+	}
+	wantDigest := ""
+	wantBody := ""
+	for _, body := range bodies {
+		request, err := Parse([]byte(body), 64, 128)
+		if err != nil {
+			t.Fatalf("Parse() error: %v", err)
+		}
+		sum := sha256.Sum256(request.Body)
+		if request.Digest != fmt.Sprintf("%x", sum) {
+			t.Fatalf("Digest = %s, want SHA-256 of Body %s", request.Digest, fmt.Sprintf("%x", sum))
+		}
+		if wantBody == "" {
+			wantBody, wantDigest = string(request.Body), request.Digest
+			continue
+		}
+		if string(request.Body) != wantBody || request.Digest != wantDigest {
+			t.Fatalf("equivalent upstream bodies have different digests: %s != %s", request.Digest, wantDigest)
+		}
 	}
 }
 

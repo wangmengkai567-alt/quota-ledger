@@ -76,7 +76,7 @@ RETURNING attempt_id;
 -- name: ReleaseAttempt :one
 UPDATE request_attempt
 SET status = 'RELEASED', updated_at = now()
-WHERE attempt_id = $1 AND status = 'RESERVED'
+WHERE attempt_id = $1 AND status IN ('RESERVED', 'IN_FLIGHT')
 RETURNING attempt_id;
 
 -- name: ReleaseFrozen :one
@@ -105,10 +105,11 @@ SET provider_request_id = $2, updated_at = now()
 WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2)
 RETURNING attempt_id;
 
--- name: RecordProviderStreamID :exec
+-- name: RecordProviderStreamID :one
 UPDATE request_attempt
 SET provider_stream_id = $2, updated_at = now()
-WHERE attempt_id = $1 AND (provider_stream_id IS NULL OR provider_stream_id = $2);
+WHERE attempt_id = $1 AND (provider_stream_id IS NULL OR provider_stream_id = $2)
+RETURNING attempt_id;
 
 -- name: UpdateClientResult :exec
 UPDATE llm_request
