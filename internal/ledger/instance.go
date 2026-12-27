@@ -63,14 +63,15 @@ func (s *Store) watchInstanceLock(conn *pgx.Conn) {
 			return
 		}
 		if err != nil || closed {
-			s.ready.Store(false)
-			close(s.lockLost)
+			s.loseInstanceLock()
 			return
 		}
 	}
 }
 
 func (s *Store) MarkReady() error {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
 	if s.lockConn == nil || s.closing.Load() {
 		return errors.New("instance lock is not held")
 	}
@@ -81,6 +82,13 @@ func (s *Store) MarkReady() error {
 	}
 	s.ready.Store(true)
 	return nil
+}
+
+func (s *Store) loseInstanceLock() {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	s.ready.Store(false)
+	close(s.lockLost)
 }
 
 func (s *Store) StopAdmission() {
@@ -100,8 +108,10 @@ func (s *Store) BootID() string {
 }
 
 func (s *Store) Close() {
+	s.lockMu.Lock()
 	s.closing.Store(true)
 	s.ready.Store(false)
+	s.lockMu.Unlock()
 	if s.lockConn != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = s.closeInstanceLock(ctx)

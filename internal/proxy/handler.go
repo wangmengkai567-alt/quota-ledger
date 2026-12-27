@@ -199,7 +199,11 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	accounted := false
 	defer func() {
 		if !accounted {
-			if err := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); err != nil {
+			result := ledger.ClientIncomplete
+			if r.Context().Err() != nil {
+				result = ledger.ClientDisconnected
+			}
+			if err := h.uncertain(requestID, attemptID, result); err != nil {
 				h.logger.Error("cannot mark interrupted request uncertain", "request_id", requestID, "attempt_id", attemptID, "error", err)
 			}
 		}
@@ -260,12 +264,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	if request.Stream {
 		accounted = h.proxyStream(w, ctx, response, request, requestID, attemptID)
 	} else {
-		accounted = h.proxyJSON(w, ctx, response, requestID, attemptID)
+		accounted = h.proxyJSON(w, ctx, r.Context(), response, requestID, attemptID)
 	}
 	h.logger.Info("request completed", "request_id", requestID, "attempt_id", attemptID, "model", request.Model, "stream", request.Stream, "input_estimate", estimate.InputTokens, "reserved_tokens", reserved, "duration", time.Since(started))
 }
 
-func (h *Handler) proxyJSON(w http.ResponseWriter, ctx context.Context, response *http.Response, requestID, attemptID string) bool {
+func (h *Handler) proxyJSON(w http.ResponseWriter, ctx, clientCtx context.Context, response *http.Response, requestID, attemptID string) bool {
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "application/json" {
 		return h.rejectWithUncertain(w, requestID, attemptID, "upstream did not return JSON")
@@ -273,7 +277,11 @@ func (h *Handler) proxyJSON(w http.ResponseWriter, ctx context.Context, response
 	body, err := readLimited(ctx, response.Body, h.cfg.MaxResponseBytes, h.cfg.ReadIdleTimeout)
 	if err != nil || !json.Valid(body) {
 		h.logger.Warn("invalid upstream JSON", "request_id", requestID, "error", err)
-		return h.rejectWithUncertain(w, requestID, attemptID, "cannot read a valid bounded JSON response")
+		result := ledger.ClientFailed
+		if clientCtx.Err() != nil {
+			result = ledger.ClientDisconnected
+		}
+		return h.rejectWithUncertainResult(w, requestID, attemptID, "cannot read a valid bounded JSON response", result)
 	}
 	var envelope struct {
 		ID    string          `json:"id"`
@@ -334,8 +342,10 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 	events := 0
 	var usage *ledger.Usage
 	usageInvalid := false
+	sawUsage := false
 	sawDone := false
 	holding := false
+	invalidTail := false
 	disconnected := false
 	pending := make([]pendingEvent, 0, 2)
 	for scanner.Scan() {
@@ -351,8 +361,6 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 		item := pendingEvent{raw: raw, data: data}
 		if strings.TrimSpace(data) == "[DONE]" {
 			item.isDone = true
-			sawDone = true
-			holding = true
 		} else if data != "" {
 			var envelope struct {
 				ID    string          `json:"id"`
@@ -363,7 +371,6 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 				parsed, present, valid := parseUsage(envelope.Usage)
 				if present {
 					item.hasUsage = true
-					holding = true
 					if !valid {
 						usageInvalid = true
 					} else if usage != nil && *usage != parsed {
@@ -374,6 +381,23 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 					}
 				}
 			}
+		}
+		if holding {
+			secondTrailer := item.isDone && !sawDone || item.hasUsage && !sawUsage
+			if !secondTrailer {
+				usageInvalid = true
+				invalidTail = true
+				h.logger.Warn("unexpected SSE event after final trailer", "request_id", requestID, "attempt_id", attemptID)
+				break
+			}
+		}
+		if item.isDone {
+			sawDone = true
+			holding = true
+		}
+		if item.hasUsage {
+			sawUsage = true
+			holding = true
 		}
 		if holding {
 			pending = append(pending, item)
@@ -437,7 +461,7 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 		events++
 	}
 	result := ledger.ClientCompleted
-	if writeFailed || !sawDone {
+	if writeFailed || !sawDone || invalidTail {
 		result = ledger.ClientIncomplete
 	}
 	if disconnected || ctx.Err() == context.Canceled {
@@ -475,7 +499,11 @@ func (h *Handler) serveLedger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) rejectWithUncertain(w http.ResponseWriter, requestID, attemptID, message string) bool {
-	if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+	return h.rejectWithUncertainResult(w, requestID, attemptID, message, ledger.ClientFailed)
+}
+
+func (h *Handler) rejectWithUncertainResult(w http.ResponseWriter, requestID, attemptID, message, clientResult string) bool {
+	if err := h.uncertain(requestID, attemptID, clientResult); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
 		return false
 	}
