@@ -14,6 +14,7 @@ import (
 
 	"tally/internal/auth"
 	"tally/internal/config"
+	"tally/internal/console"
 	"tally/internal/ledger"
 	"tally/internal/metering"
 	"tally/internal/proxy"
@@ -76,13 +77,14 @@ func run(logger *slog.Logger) error {
 	adminMux := http.NewServeMux()
 	adminMux.Handle("/api/ledger/", auth.Bearer(cfg.MaintenanceToken, http.HandlerFunc(gateway.ServeReconcile)))
 	adminMux.Handle("/metrics", auth.Bearer(cfg.MetricsToken, http.HandlerFunc(gateway.ServeMetrics)))
+	console.New(cfg, store, gateway, logger).RegisterRoutes(adminMux)
 	server := &http.Server{
 		Addr: cfg.Addr, Handler: mux, ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 0, IdleTimeout: 90 * time.Second,
 	}
 	adminServer := &http.Server{
 		Addr: cfg.AdminAddr, Handler: adminMux, ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second,
+		ReadTimeout: 0, WriteTimeout: 0, IdleTimeout: 90 * time.Second,
 	}
 	go runRecovery(runCtx, store, cfg, logger)
 	serverErrors := make(chan error, 2)

@@ -9,10 +9,10 @@ import (
 )
 
 type AccountingMetrics struct {
-	ConfirmedChargedTokens    int64
-	ConservativeChargedTokens int64
-	UnclosedFrozenTokens      int64
-	Quota                     Quota
+	ConfirmedChargedTokens    int64 `json:"confirmed_charged_tokens"`
+	ConservativeChargedTokens int64 `json:"conservative_charged_tokens"`
+	UnclosedFrozenTokens      int64 `json:"unclosed_frozen_tokens"`
+	Quota                     Quota `json:"quota"`
 }
 
 func (s *Store) RecoverStartup(ctx context.Context, reconcileWindow, finalizeGrace time.Duration) error {
