@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"tally/internal/chat"
 	"tally/internal/config"
+	"tally/internal/ledger"
 	"tally/internal/metering"
 )
 
@@ -26,11 +28,13 @@ type Handler struct {
 	cfg      config.Config
 	models   map[string]config.Model
 	metering *metering.Registry
+	ledger   *ledger.Store
 	client   *http.Client
 	logger   *slog.Logger
+	bootID   string
 }
 
-func New(cfg config.Config, meter *metering.Registry, logger *slog.Logger) *Handler {
+func New(cfg config.Config, meter *metering.Registry, store *ledger.Store, logger *slog.Logger) *Handler {
 	models := make(map[string]config.Model, len(cfg.Models))
 	for _, model := range cfg.Models {
 		models[model.Name] = model
@@ -51,10 +55,14 @@ func New(cfg config.Config, meter *metering.Registry, logger *slog.Logger) *Hand
 		Transport:     transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Handler{cfg: cfg, models: models, metering: meter, client: client, logger: logger}
+	return &Handler{cfg: cfg, models: models, metering: meter, ledger: store, client: client, logger: logger, bootID: newRequestID()}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/ledger/") {
+		h.serveLedger(w, r)
+		return
+	}
 	if r.URL.Path != "/v1/chat/completions" {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
 		return
@@ -64,6 +72,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
+	h.serveChat(w, r)
+}
+
+func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	requestID := newRequestID()
 	w.Header().Set("X-Request-Id", requestID)
 	started := time.Now()
@@ -98,17 +110,60 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	idempotencyKey, err := requestIdempotencyKey(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	estimate, err := h.metering.Estimate(ctx, request.Model, request.EnableThinking, request.Messages)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "metering_unavailable", err.Error())
 		return
 	}
+	reserved, err := reserveTokens(estimate.InputTokens, model.InputMargin, request.OutputTokens, model.OutputMargin)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	w.Header().Set("X-Input-Estimate", fmt.Sprintf("%d", estimate.InputTokens))
 	w.Header().Set("X-Input-Content-Tokens", fmt.Sprintf("%d", estimate.ContentTokens))
 	w.Header().Set("X-Input-Overhead-Tokens", fmt.Sprintf("%d", estimate.OverheadTokens))
+	w.Header().Set("X-Reserved-Tokens", fmt.Sprintf("%d", reserved))
+
+	attemptID := newRequestID()
+	admission, err := h.ledger.Reserve(ctx, ledger.ReserveParams{
+		RequestID: requestID, AttemptID: attemptID, BootID: h.bootID,
+		IdempotencyKey: idempotencyKey, RequestDigest: request.Digest,
+		Provider: model.Provider, ProviderAccountScope: model.ProviderAccountScope,
+		Model: model.Name, RequestDeadline: time.Now().Add(h.cfg.RequestTimeout),
+		MeteringVersion: model.MeteringVersion, InputContentTokens: estimate.ContentTokens,
+		InputOverheadTokens: estimate.OverheadTokens, InputMarginTokens: model.InputMargin,
+		OutputLimitTokens: request.OutputTokens, OutputMarginTokens: model.OutputMargin,
+		ReservedTokens: reserved,
+	})
+	if errors.Is(err, ledger.ErrIdempotencyConflict) {
+		writeDuplicate(w, admission, "idempotency_conflict", "idempotency key belongs to a different request", http.StatusUnprocessableEntity)
+		return
+	}
+	if errors.Is(err, ledger.ErrInsufficientFunds) {
+		writeError(w, http.StatusPaymentRequired, "insufficient_quota", "available token quota is below the required reservation")
+		return
+	}
+	if err != nil {
+		h.logger.Error("reservation failed", "request_id", requestID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm token reservation")
+		return
+	}
+	if admission.Existing {
+		writeDuplicate(w, admission, "duplicate_request", "request with this idempotency key was already admitted", http.StatusConflict)
+		return
+	}
+	requestID = admission.RequestID
+	attemptID = admission.AttemptID
 
 	upstreamRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(model.BaseURL, "/")+"/chat/completions", bytes.NewReader(request.Body))
 	if err != nil {
+		h.release(requestID, attemptID)
 		writeError(w, http.StatusInternalServerError, "upstream_configuration_error", "cannot create upstream request")
 		return
 	}
@@ -118,54 +173,108 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstreamRequest.Header.Set("Content-Type", "application/json")
 	upstreamRequest.Header.Set("Accept", "application/json, text/event-stream")
 	upstreamRequest.Header.Set("Authorization", "Bearer "+model.APIKey)
-	upstreamRequest.Header.Set("X-DashScope-Custom-Data", requestID)
-	upstreamRequest.Header.Set("User-Agent", "tally-p1/1.0")
+	upstreamRequest.Header.Set("X-DashScope-Custom-Data", attemptID)
+	upstreamRequest.Header.Set("User-Agent", "tally-p2/1.0")
+
+	if err := h.ledger.BeginInFlight(ctx, requestID, attemptID, h.bootID); err != nil {
+		h.release(requestID, attemptID)
+		if uncertainErr := h.uncertain(requestID, attemptID, ledger.ClientFailed); uncertainErr != nil && !errors.Is(uncertainErr, ledger.ErrInvalidTransition) {
+			h.logger.Error("cannot close failed send permission", "request_id", requestID, "attempt_id", attemptID, "error", uncertainErr)
+		}
+		h.logger.Error("cannot acquire send permission", "request_id", requestID, "attempt_id", attemptID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm upstream send permission")
+		return
+	}
+	accounted := false
+	defer func() {
+		if !accounted {
+			if err := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); err != nil {
+				h.logger.Error("cannot mark interrupted request uncertain", "request_id", requestID, "attempt_id", attemptID, "error", err)
+			}
+		}
+	}()
 
 	response, err := h.client.Do(upstreamRequest)
 	if err != nil {
-		if r.Context().Err() != nil {
-			h.logger.Info("client cancelled before upstream response", "request_id", requestID, "model", request.Model)
-			return
+		if r.Context().Err() == nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				if markErr := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); markErr == nil {
+					accounted = true
+					writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out")
+				} else {
+					writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+				}
+			} else {
+				if markErr := h.uncertain(requestID, attemptID, ledger.ClientIncomplete); markErr == nil {
+					accounted = true
+					writeError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request failed")
+				} else {
+					writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+				}
+			}
+			h.logger.Warn("upstream request failed", "request_id", requestID, "model", request.Model, "error", err)
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out")
-		} else {
-			writeError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request failed")
-		}
-		h.logger.Warn("upstream request failed", "request_id", requestID, "model", request.Model, "error", err)
 		return
 	}
 	defer response.Body.Close()
 	if upstreamID := response.Header.Get("x-request-id"); upstreamID != "" {
 		w.Header().Set("X-Upstream-Request-Id", upstreamID)
+		h.recordProviderRequestID(attemptID, upstreamID)
 	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+			return
+		}
+		accounted = true
 		writeError(w, http.StatusBadGateway, "upstream_redirect", "upstream redirects are not followed")
 		return
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+			return
+		}
+		accounted = true
 		h.relayUpstreamError(w, ctx, response)
 		return
 	}
 	if request.Stream {
-		h.proxyStream(w, ctx, response, requestID, request.Model)
+		accounted = h.proxyStream(w, ctx, response, request, requestID, attemptID)
 	} else {
-		h.proxyJSON(w, ctx, response, requestID, request.Model)
+		accounted = h.proxyJSON(w, ctx, response, requestID, attemptID)
 	}
-	h.logger.Info("request completed", "request_id", requestID, "model", request.Model, "stream", request.Stream, "input_estimate", estimate.InputTokens, "duration", time.Since(started))
+	h.logger.Info("request completed", "request_id", requestID, "attempt_id", attemptID, "model", request.Model, "stream", request.Stream, "input_estimate", estimate.InputTokens, "reserved_tokens", reserved, "duration", time.Since(started))
 }
 
-func (h *Handler) proxyJSON(w http.ResponseWriter, ctx context.Context, response *http.Response, requestID, model string) {
+func (h *Handler) proxyJSON(w http.ResponseWriter, ctx context.Context, response *http.Response, requestID, attemptID string) bool {
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "application/json" {
-		writeError(w, http.StatusBadGateway, "invalid_upstream_response", "upstream did not return JSON")
-		return
+		return h.rejectWithUncertain(w, requestID, attemptID, "upstream did not return JSON")
 	}
 	body, err := readLimited(ctx, response.Body, h.cfg.MaxResponseBytes, h.cfg.ReadIdleTimeout)
 	if err != nil || !json.Valid(body) {
-		writeError(w, http.StatusBadGateway, "invalid_upstream_response", "cannot read a valid bounded JSON response")
-		h.logger.Warn("invalid upstream JSON", "request_id", requestID, "model", model, "error", err)
-		return
+		h.logger.Warn("invalid upstream JSON", "request_id", requestID, "error", err)
+		return h.rejectWithUncertain(w, requestID, attemptID, "cannot read a valid bounded JSON response")
+	}
+	var envelope struct {
+		ID    string          `json:"id"`
+		Usage json.RawMessage `json:"usage"`
+	}
+	_ = json.Unmarshal(body, &envelope)
+	h.recordProviderStreamID(attemptID, envelope.ID)
+	usage, present, valid := parseUsage(envelope.Usage)
+	if present && valid {
+		if err := h.settle(requestID, attemptID, usage); err != nil {
+			h.logger.Error("JSON settlement failed", "request_id", requestID, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm usage settlement")
+			return false
+		}
+	} else {
+		if err := h.uncertain(requestID, attemptID, ledger.ClientPending); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm uncertain accounting state")
+			return false
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
@@ -174,16 +283,26 @@ func (h *Handler) proxyJSON(w http.ResponseWriter, ctx context.Context, response
 	_ = controller.SetWriteDeadline(time.Now().Add(h.cfg.WriteTimeout))
 	_, err = w.Write(body)
 	_ = controller.SetWriteDeadline(time.Time{})
+	result := ledger.ClientCompleted
 	if err != nil {
+		result = ledger.ClientDisconnected
 		h.logger.Info("downstream JSON write failed", "request_id", requestID, "error", err)
 	}
+	h.setClientResult(requestID, result)
+	return true
 }
 
-func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, response *http.Response, requestID, model string) {
+type pendingEvent struct {
+	raw      []byte
+	data     string
+	isDone   bool
+	hasUsage bool
+}
+
+func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, response *http.Response, request chat.Request, requestID, attemptID string) bool {
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "text/event-stream" {
-		writeError(w, http.StatusBadGateway, "invalid_upstream_response", "upstream did not return an SSE stream")
-		return
+		return h.rejectWithUncertain(w, requestID, attemptID, "upstream did not return an SSE stream")
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -195,51 +314,226 @@ func (h *Handler) proxyStream(w http.ResponseWriter, ctx context.Context, respon
 	scanner.Buffer(make([]byte, 64*1024), h.cfg.MaxEventBytes)
 	scanner.Split(splitSSE)
 	events := 0
-	sawUsage := false
+	var usage *ledger.Usage
+	usageInvalid := false
 	sawDone := false
+	holding := false
+	disconnected := false
+	pending := make([]pendingEvent, 0, 2)
 	for scanner.Scan() {
-		raw := scanner.Bytes()
+		raw := bytes.Clone(scanner.Bytes())
 		if len(bytes.TrimSpace(raw)) == 0 {
 			continue
 		}
 		data, err := eventData(raw)
 		if err != nil {
 			h.logger.Warn("invalid SSE event", "request_id", requestID, "error", err)
-			return
+			break
 		}
+		item := pendingEvent{raw: raw, data: data}
 		if strings.TrimSpace(data) == "[DONE]" {
+			item.isDone = true
 			sawDone = true
+			holding = true
 		} else if data != "" {
 			var envelope struct {
+				ID    string          `json:"id"`
 				Usage json.RawMessage `json:"usage"`
 			}
-			if json.Unmarshal([]byte(data), &envelope) == nil && len(envelope.Usage) > 0 && string(envelope.Usage) != "null" {
-				sawUsage = true
+			if json.Unmarshal([]byte(data), &envelope) == nil {
+				h.recordProviderStreamID(attemptID, envelope.ID)
+				parsed, present, valid := parseUsage(envelope.Usage)
+				if present {
+					item.hasUsage = true
+					holding = true
+					if !valid {
+						usageInvalid = true
+					} else if usage != nil && *usage != parsed {
+						usageInvalid = true
+					} else {
+						copy := parsed
+						usage = &copy
+					}
+				}
 			}
+		}
+		if holding {
+			pending = append(pending, item)
+			continue
 		}
 		event, err := normalizeEvent(raw)
 		if err != nil {
 			h.logger.Warn("invalid SSE encoding", "request_id", requestID, "error", err)
-			return
+			break
 		}
-		if err := controller.SetWriteDeadline(time.Now().Add(h.cfg.WriteTimeout)); err != nil {
-			return
-		}
-		_, writeErr := w.Write(event)
-		if writeErr == nil {
-			writeErr = controller.Flush()
-		}
-		_ = controller.SetWriteDeadline(time.Time{})
-		if writeErr != nil {
-			h.logger.Info("downstream stream closed", "request_id", requestID, "error", writeErr)
-			return
+		if err := writeStreamEvent(controller, w, event, h.cfg.WriteTimeout); err != nil {
+			disconnected = true
+			h.logger.Info("downstream stream closed", "request_id", requestID, "error", err)
+			break
 		}
 		events++
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		h.logger.Warn("upstream stream ended abnormally", "request_id", requestID, "model", model, "error", err)
+		h.logger.Warn("upstream stream ended abnormally", "request_id", requestID, "error", err)
 	}
-	h.logger.Info("stream summary", "request_id", requestID, "events", events, "usage_received", sawUsage, "done_received", sawDone)
+	if ctx.Err() != nil {
+		disconnected = disconnected || ctx.Err() == context.Canceled
+	}
+	if usage != nil && !usageInvalid {
+		if err := h.settle(requestID, attemptID, *usage); err != nil {
+			h.logger.Error("stream settlement failed", "request_id", requestID, "error", err)
+			h.writeStreamAccountingError(w, controller, requestID)
+			return false
+		}
+	} else {
+		if err := h.uncertain(requestID, attemptID, ledger.ClientPending); err != nil {
+			h.logger.Error("stream uncertain transition failed", "request_id", requestID, "error", err)
+			h.writeStreamAccountingError(w, controller, requestID)
+			return false
+		}
+	}
+	writeFailed := disconnected
+	for _, item := range pending {
+		if writeFailed {
+			break
+		}
+		raw := item.raw
+		if item.hasUsage && !request.UsageRequested && !item.isDone {
+			var err error
+			raw, err = withoutUsage(raw)
+			if err != nil {
+				h.logger.Warn("cannot remove upstream usage", "request_id", requestID, "error", err)
+				writeFailed = true
+				break
+			}
+		}
+		event, err := normalizeEvent(raw)
+		if err == nil {
+			err = writeStreamEvent(controller, w, event, h.cfg.WriteTimeout)
+		}
+		if err != nil {
+			writeFailed = true
+			disconnected = true
+			break
+		}
+		events++
+	}
+	result := ledger.ClientCompleted
+	if writeFailed || !sawDone {
+		result = ledger.ClientIncomplete
+	}
+	if disconnected || ctx.Err() == context.Canceled {
+		result = ledger.ClientDisconnected
+	}
+	h.setClientResult(requestID, result)
+	h.logger.Info("stream summary", "request_id", requestID, "events", events, "usage_received", usage != nil && !usageInvalid, "done_received", sawDone)
+	return true
+}
+
+func (h *Handler) serveLedger(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
+	requestID := strings.TrimPrefix(r.URL.Path, "/api/ledger/")
+	if requestID == "" || strings.Contains(requestID, "/") {
+		writeError(w, http.StatusNotFound, "not_found", "ledger request not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.cfg.AccountingTimeout)
+	defer cancel()
+	view, err := h.ledger.Get(ctx, requestID)
+	if errors.Is(err, ledger.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ledger request not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot read ledger")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(view)
+}
+
+func (h *Handler) rejectWithUncertain(w http.ResponseWriter, requestID, attemptID, message string) bool {
+	if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot confirm accounting state")
+		return false
+	}
+	writeError(w, http.StatusBadGateway, "invalid_upstream_response", message)
+	return true
+}
+
+func (h *Handler) settle(requestID, attemptID string, usage ledger.Usage) error {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	return h.ledger.Settle(ctx, requestID, attemptID, usage)
+}
+
+func (h *Handler) uncertain(requestID, attemptID, result string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	return h.ledger.MarkUncertain(ctx, requestID, attemptID, result, time.Now().Add(h.cfg.ReconcileWindow))
+}
+
+func (h *Handler) release(requestID, attemptID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	if err := h.ledger.Release(ctx, requestID, attemptID); err != nil {
+		h.logger.Error("reservation release failed", "request_id", requestID, "attempt_id", attemptID, "error", err)
+	}
+}
+
+func (h *Handler) setClientResult(requestID, result string) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	if err := h.ledger.SetClientResult(ctx, requestID, result); err != nil {
+		h.logger.Error("client result update failed", "request_id", requestID, "error", err)
+	}
+}
+
+func (h *Handler) recordProviderRequestID(attemptID, value string) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	if err := h.ledger.RecordProviderRequestID(ctx, attemptID, value); err != nil {
+		h.logger.Warn("provider request ID save failed", "attempt_id", attemptID, "error", err)
+	}
+}
+
+func (h *Handler) recordProviderStreamID(attemptID, value string) {
+	if value == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AccountingTimeout)
+	defer cancel()
+	if err := h.ledger.RecordProviderStreamID(ctx, attemptID, value); err != nil {
+		h.logger.Warn("provider stream ID save failed", "attempt_id", attemptID, "error", err)
+	}
+}
+
+func (h *Handler) writeStreamAccountingError(w http.ResponseWriter, controller *http.ResponseController, requestID string) {
+	payload, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": "accounting state could not be confirmed", "type": "accounting_unavailable",
+			"request_id": requestID, "retryable": false,
+		},
+	})
+	event := append([]byte("data: "), payload...)
+	event = append(event, '\n', '\n')
+	_ = writeStreamEvent(controller, w, event, h.cfg.WriteTimeout)
+}
+
+func writeStreamEvent(controller *http.ResponseController, w http.ResponseWriter, event []byte, timeout time.Duration) error {
+	if err := controller.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	_, err := w.Write(event)
+	if err == nil {
+		err = controller.Flush()
+	}
+	_ = controller.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (h *Handler) relayUpstreamError(w http.ResponseWriter, ctx context.Context, response *http.Response) {
@@ -251,6 +545,43 @@ func (h *Handler) relayUpstreamError(w http.ResponseWriter, ctx context.Context,
 		return
 	}
 	writeError(w, http.StatusBadGateway, "upstream_error", "upstream returned an unreadable error response")
+}
+
+func requestIdempotencyKey(r *http.Request) (*string, error) {
+	value := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if value == "" {
+		return nil, nil
+	}
+	if len(value) > 255 {
+		return nil, errors.New("Idempotency-Key cannot exceed 255 bytes")
+	}
+	return &value, nil
+}
+
+func reserveTokens(values ...int64) (int64, error) {
+	total := int64(0)
+	for _, value := range values {
+		if value < 0 || total > math.MaxInt64-value {
+			return 0, errors.New("token reservation is invalid or overflows int64")
+		}
+		total += value
+	}
+	if total <= 0 {
+		return 0, errors.New("token reservation must be positive")
+	}
+	return total, nil
+}
+
+func writeDuplicate(w http.ResponseWriter, admission ledger.Admission, code, message string, status int) {
+	w.Header().Set("X-Request-Id", admission.RequestID)
+	w.Header().Set("x-should-retry", "false")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":      map[string]any{"message": message, "type": code, "code": code},
+		"request_id": admission.RequestID, "status": admission.Status,
+		"ledger_url": "/api/ledger/" + admission.RequestID, "retryable": false,
+	})
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {

@@ -9,22 +9,29 @@ import (
 )
 
 type Model struct {
-	Name              string
-	Provider          string
-	BaseURL           string
-	APIKey            string
-	TokenizerPath     string
-	BaseOverhead      int64
-	SystemOverhead    int64
-	UserOverhead      int64
-	AssistantOverhead int64
-	ThinkingOverhead  int64
-	DefaultOutput     int64
-	MaxOutput         int64
+	Name                 string
+	Provider             string
+	ProviderAccountScope string
+	BaseURL              string
+	APIKey               string
+	TokenizerPath        string
+	MeteringVersion      string
+	BaseOverhead         int64
+	SystemOverhead       int64
+	UserOverhead         int64
+	AssistantOverhead    int64
+	ThinkingOverhead     int64
+	InputMargin          int64
+	OutputMargin         int64
+	DefaultOutput        int64
+	MaxOutput            int64
 }
 
 type Config struct {
 	Addr                  string
+	DatabaseURL           string
+	ProjectID             string
+	BudgetTokens          int64
 	Models                []Model
 	MaxRequestBytes       int64
 	MaxResponseBytes      int64
@@ -33,6 +40,8 @@ type Config struct {
 	ResponseHeaderTimeout time.Duration
 	ReadIdleTimeout       time.Duration
 	RequestTimeout        time.Duration
+	AccountingTimeout     time.Duration
+	ReconcileWindow       time.Duration
 	WriteTimeout          time.Duration
 	ReadHeaderTimeout     time.Duration
 	ShutdownTimeout       time.Duration
@@ -48,29 +57,53 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	inputMargin, err := int64Env("TALLY_INPUT_MARGIN_TOKENS", 32)
+	if err != nil {
+		return Config{}, err
+	}
+	outputMargin, err := int64Env("TALLY_OUTPUT_MARGIN_TOKENS", 10)
+	if err != nil {
+		return Config{}, err
+	}
+	budget, err := int64Env("TALLY_BUDGET_TOKENS", 100000)
+	if err != nil {
+		return Config{}, err
+	}
 	if defaultOutput <= 0 || maxOutput < defaultOutput {
 		return Config{}, fmt.Errorf("invalid output token limits")
+	}
+	if inputMargin < 0 || outputMargin < 0 || budget < 0 {
+		return Config{}, fmt.Errorf("token margins and budget cannot be negative")
 	}
 
 	cfg := Config{
 		Addr:             env("TALLY_ADDR", ":8080"),
+		DatabaseURL:      env("TALLY_DATABASE_URL", "postgres://tally:tally@127.0.0.1:5432/tally?sslmode=disable"),
+		ProjectID:        env("TALLY_PROJECT_ID", "default"),
+		BudgetTokens:     budget,
 		MaxRequestBytes:  1 << 20,
 		MaxResponseBytes: 4 << 20,
 		MaxEventBytes:    1 << 20,
 		Models: []Model{
 			{
 				Name: "qwen3.8-flash", Provider: "bailian",
-				BaseURL: env("TALLY_BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-				APIKey:  os.Getenv("DASHSCOPE_API_KEY"), TokenizerPath: tokenizerPath,
-				BaseOverhead: 3, SystemOverhead: 3, UserOverhead: 3, AssistantOverhead: 3,
-				ThinkingOverhead: 0, DefaultOutput: defaultOutput, MaxOutput: maxOutput,
+				ProviderAccountScope: env("TALLY_BAILIAN_ACCOUNT_SCOPE", "bailian-beijing-default"),
+				BaseURL:              env("TALLY_BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+				APIKey:               os.Getenv("DASHSCOPE_API_KEY"), TokenizerPath: tokenizerPath,
+				MeteringVersion: env("TALLY_METERING_VERSION", "qwen3.8-flash-812d96e-tokcount-0.0.1"),
+				BaseOverhead:    3, SystemOverhead: 3, UserOverhead: 3, AssistantOverhead: 3,
+				ThinkingOverhead: 0, InputMargin: inputMargin, OutputMargin: outputMargin,
+				DefaultOutput: defaultOutput, MaxOutput: maxOutput,
 			},
 			{
 				Name: "mock-qwen", Provider: "mock",
-				BaseURL: env("TALLY_MOCK_BASE_URL", "http://127.0.0.1:18081/v1"),
-				APIKey:  env("MOCK_API_KEY", "mock-key"), TokenizerPath: tokenizerPath,
-				BaseOverhead: 3, SystemOverhead: 3, UserOverhead: 3, AssistantOverhead: 3,
-				ThinkingOverhead: 0, DefaultOutput: defaultOutput, MaxOutput: maxOutput,
+				ProviderAccountScope: env("TALLY_MOCK_ACCOUNT_SCOPE", "mock-local-default"),
+				BaseURL:              env("TALLY_MOCK_BASE_URL", "http://127.0.0.1:18081/v1"),
+				APIKey:               env("MOCK_API_KEY", "mock-key"), TokenizerPath: tokenizerPath,
+				MeteringVersion: env("TALLY_METERING_VERSION", "qwen3.8-flash-812d96e-tokcount-0.0.1"),
+				BaseOverhead:    3, SystemOverhead: 3, UserOverhead: 3, AssistantOverhead: 3,
+				ThinkingOverhead: 0, InputMargin: inputMargin, OutputMargin: outputMargin,
+				DefaultOutput: defaultOutput, MaxOutput: maxOutput,
 			},
 		},
 	}
@@ -86,6 +119,12 @@ func Load() (Config, error) {
 	if cfg.RequestTimeout, err = durationEnv("TALLY_REQUEST_TIMEOUT", 10*time.Minute); err != nil {
 		return Config{}, err
 	}
+	if cfg.AccountingTimeout, err = durationEnv("TALLY_ACCOUNTING_TIMEOUT", 10*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.ReconcileWindow, err = durationEnv("TALLY_RECONCILE_WINDOW", 24*time.Hour); err != nil {
+		return Config{}, err
+	}
 	if cfg.WriteTimeout, err = durationEnv("TALLY_WRITE_TIMEOUT", 15*time.Second); err != nil {
 		return Config{}, err
 	}
@@ -99,6 +138,9 @@ func Load() (Config, error) {
 		if strings.TrimSpace(model.BaseURL) == "" {
 			return Config{}, fmt.Errorf("%s: empty upstream base URL", model.Name)
 		}
+	}
+	if strings.TrimSpace(cfg.DatabaseURL) == "" || strings.TrimSpace(cfg.ProjectID) == "" {
+		return Config{}, fmt.Errorf("database URL and project ID are required")
 	}
 	return cfg, nil
 }

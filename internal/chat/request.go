@@ -2,6 +2,7 @@ package chat
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,9 @@ type Request struct {
 	Messages       []Message
 	Stream         bool
 	EnableThinking bool
+	UsageRequested bool
+	OutputTokens   int64
+	Digest         string
 	Body           []byte
 }
 
@@ -104,6 +108,12 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 	}
 	delete(fields, "max_tokens")
 	fields["max_completion_tokens"] = output
+	canonical, err := json.Marshal(fields)
+	if err != nil {
+		return Request{}, fmt.Errorf("canonicalize request: %w", err)
+	}
+	digest := sha256.Sum256(canonical)
+	usageRequested := false
 	if stream {
 		streamOptions, ok := fields["stream_options"].(map[string]any)
 		if !ok {
@@ -111,6 +121,13 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 				return Request{}, errors.New("stream_options must be an object")
 			}
 			streamOptions = make(map[string]any)
+		}
+		if value, exists := streamOptions["include_usage"]; exists {
+			var valid bool
+			usageRequested, valid = value.(bool)
+			if !valid {
+				return Request{}, errors.New("stream_options.include_usage must be a boolean")
+			}
 		}
 		streamOptions["include_usage"] = true
 		fields["stream_options"] = streamOptions
@@ -121,7 +138,11 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 	if err != nil {
 		return Request{}, fmt.Errorf("normalize request: %w", err)
 	}
-	return Request{Model: model, Messages: messages, Stream: stream, EnableThinking: thinking, Body: normalized}, nil
+	return Request{
+		Model: model, Messages: messages, Stream: stream, EnableThinking: thinking,
+		UsageRequested: usageRequested, OutputTokens: output,
+		Digest: fmt.Sprintf("%x", digest), Body: normalized,
+	}, nil
 }
 
 func parseMessages(value any) ([]Message, error) {

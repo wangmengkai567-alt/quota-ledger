@@ -157,8 +157,14 @@ func streamEvents(scenario string) []string {
 		"data: {\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好，\"},\"finish_reason\":null}]}\n\n",
 		"data: {\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"世界🌍\"},\"finish_reason\":\"stop\"}]}\n\n",
 	}
-	if scenario != "no-usage" {
-		events = append(events, "data: {\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mock-qwen\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"total_tokens\":21}}\n\n")
+	if scenario == "usage-with-content" {
+		events[len(events)-1] = "data: {\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"世界🌍\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"total_tokens\":21}}\n\n"
+	} else if scenario != "no-usage" {
+		usage := "\"prompt_tokens\":12,\"completion_tokens\":9,\"total_tokens\":21"
+		if scenario == "invalid-usage" {
+			usage = "\"prompt_tokens\":12,\"completion_tokens\":9,\"total_tokens\":22"
+		}
+		events = append(events, "data: {\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mock-qwen\",\"choices\":[],\"usage\":{"+usage+"}}\n\n")
 	}
 	if scenario != "no-done" {
 		events = append(events, "data: [DONE]\n\n")
@@ -212,7 +218,7 @@ func (h *Handler) configure(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch settings.Scenario {
-	case "normal", "no-usage", "no-done", "disconnect", "hold", "slow-headers":
+	case "normal", "no-usage", "invalid-usage", "usage-with-content", "no-done", "disconnect", "hold", "slow-headers":
 	default:
 		writeMockError(w, http.StatusBadRequest, "unknown mock scenario")
 		return
