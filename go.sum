@@ -1,0 +1,4 @@
+github.com/sokolovb/tokcount v0.0.1 h1:ZWPvpDbO6Gjv6rj+vy7/wMDXL5IQSK2PDpo+E2ZZGjE=
+github.com/sokolovb/tokcount v0.0.1/go.mod h1:unw4rG9TjkpB1TE+K1Iws2UYTyolyLod5xUTkuvih1A=
+golang.org/x/text v0.43.0 h1:1QivrlhwAsnMOcqgOdl9my7s9OyZl8O5/UGUTJVXoWc=
+golang.org/x/text v0.43.0/go.mod h1:hbSIYA/amXcRXTFSZqh8tWHEoqRvvbKPJ2uz/KU+a+s=

@@ -1,0 +1,168 @@
+package chat
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"unicode/utf8"
+)
+
+type Message struct {
+	Role    string
+	Content string
+}
+
+type Request struct {
+	Model          string
+	Messages       []Message
+	Stream         bool
+	EnableThinking bool
+	Body           []byte
+}
+
+func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
+	if !utf8.Valid(body) {
+		return Request{}, errors.New("request body must be valid UTF-8")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil {
+		return Request{}, fmt.Errorf("invalid JSON: %w", err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return Request{}, errors.New("request body must contain one JSON object")
+	}
+	if fields == nil {
+		return Request{}, errors.New("request body must be a JSON object")
+	}
+
+	allowed := map[string]bool{
+		"model": true, "messages": true, "stream": true, "max_tokens": true,
+		"max_completion_tokens": true, "temperature": true, "top_p": true,
+		"n": true, "stop": true, "presence_penalty": true, "frequency_penalty": true,
+		"logit_bias": true, "seed": true, "stream_options": true,
+		"enable_thinking": true, "response_format": true, "user": true,
+	}
+	for name := range fields {
+		if !allowed[name] {
+			return Request{}, fmt.Errorf("unsupported request field %q", name)
+		}
+	}
+	for _, name := range []string{"tools", "tool_choice", "tool_calls", "modalities", "audio"} {
+		if _, ok := fields[name]; ok {
+			return Request{}, errors.New("tool calls and multimodal requests are not supported")
+		}
+	}
+
+	model, ok := fields["model"].(string)
+	if !ok || strings.TrimSpace(model) == "" {
+		return Request{}, errors.New("model must be a non-empty string")
+	}
+	messages, err := parseMessages(fields["messages"])
+	if err != nil {
+		return Request{}, err
+	}
+	stream, err := optionalBool(fields, "stream")
+	if err != nil {
+		return Request{}, err
+	}
+	thinking, err := optionalBool(fields, "enable_thinking")
+	if err != nil {
+		return Request{}, err
+	}
+	if n, exists := fields["n"]; exists {
+		number, ok := n.(json.Number)
+		if !ok || number.String() != "1" {
+			return Request{}, errors.New("only a single candidate is supported")
+		}
+	}
+	if _, hasLegacy := fields["max_tokens"]; hasLegacy {
+		if _, hasModern := fields["max_completion_tokens"]; hasModern {
+			return Request{}, errors.New("max_tokens and max_completion_tokens cannot both be set")
+		}
+	}
+	output := defaultOutput
+	for _, name := range []string{"max_completion_tokens", "max_tokens"} {
+		if value, exists := fields[name]; exists {
+			number, ok := value.(json.Number)
+			if !ok {
+				return Request{}, fmt.Errorf("%s must be an integer", name)
+			}
+			output, err = number.Int64()
+			if err != nil || output <= 0 || output > maxOutput {
+				return Request{}, fmt.Errorf("%s must be between 1 and %d", name, maxOutput)
+			}
+		}
+	}
+	if output <= 0 || output > maxOutput {
+		return Request{}, errors.New("invalid configured output token limit")
+	}
+	delete(fields, "max_tokens")
+	fields["max_completion_tokens"] = output
+	if stream {
+		streamOptions, ok := fields["stream_options"].(map[string]any)
+		if !ok {
+			if value, exists := fields["stream_options"]; exists && value != nil {
+				return Request{}, errors.New("stream_options must be an object")
+			}
+			streamOptions = make(map[string]any)
+		}
+		streamOptions["include_usage"] = true
+		fields["stream_options"] = streamOptions
+	} else {
+		delete(fields, "stream_options")
+	}
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return Request{}, fmt.Errorf("normalize request: %w", err)
+	}
+	return Request{Model: model, Messages: messages, Stream: stream, EnableThinking: thinking, Body: normalized}, nil
+}
+
+func parseMessages(value any) ([]Message, error) {
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 {
+		return nil, errors.New("messages must be a non-empty array")
+	}
+	messages := make([]Message, 0, len(items))
+	for _, item := range items {
+		fields, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("each message must be an object")
+		}
+		for name := range fields {
+			if name != "role" && name != "content" {
+				return nil, fmt.Errorf("unsupported message field %q", name)
+			}
+		}
+		role, roleOK := fields["role"].(string)
+		content, contentOK := fields["content"].(string)
+		if !roleOK || !contentOK {
+			return nil, errors.New("message role and string content are required; multimodal content is not supported")
+		}
+		switch role {
+		case "system", "user", "assistant":
+		default:
+			return nil, fmt.Errorf("unsupported message role %q", role)
+		}
+		messages = append(messages, Message{Role: role, Content: content})
+	}
+	return messages, nil
+}
+
+func optionalBool(fields map[string]any, name string) (bool, error) {
+	value, exists := fields[name]
+	if !exists {
+		return false, nil
+	}
+	result, ok := value.(bool)
+	if !ok {
+		return false, fmt.Errorf("%s must be a boolean", name)
+	}
+	return result, nil
+}

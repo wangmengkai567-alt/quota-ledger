@@ -1,0 +1,11 @@
+{
+  "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa",
+  "files": {
+    "tokenizer.json": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/812d96e10a0dd82b69d749e68693698cf6c36daa/tokenizer.json",
+    "LICENSE": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE"
+  },
+  "revision": "812d96e10a0dd82b69d749e68693698cf6c36daa",
+  "counter": "github.com/sokolovb/tokcount v0.0.1",
+  "license": "Qwen Community License 1.0",
+  "download_mirror": "https://hf-mirror.com"
+}
