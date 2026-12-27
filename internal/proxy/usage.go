@@ -36,8 +36,14 @@ func usageInteger(raw json.RawMessage) (int64, bool) {
 	if len(raw) == 0 {
 		return 0, false
 	}
-	var number json.Number
-	if json.Unmarshal(raw, &number) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var decoded any
+	if decoder.Decode(&decoded) != nil {
+		return 0, false
+	}
+	number, ok := decoded.(json.Number)
+	if !ok {
 		return 0, false
 	}
 	value, err := number.Int64()

@@ -138,4 +138,16 @@ go build ./cmd/gateway ./cmd/mockupstream
 docker compose config --quiet
 ```
 
-项目当前没有 Go 单元测试文件；`go test` 主要执行编译检查。可持续复现的端到端检查由上述验收脚本提供。
+`go test ./...` 默认运行单元测试；未设置数据库地址时会跳过 PostgreSQL 集成测试。可用隔离数据库运行完整回归：
+
+```bash
+docker run --rm --detach --name tally-test-postgres \
+  -e POSTGRES_USER=tally -e POSTGRES_PASSWORD=test -e POSTGRES_DB=tally \
+  -p 127.0.0.1:55432:5432 postgres:17-alpine
+until docker exec tally-test-postgres pg_isready -U tally -d tally >/dev/null 2>&1; do sleep 1; done
+export TALLY_TEST_DATABASE_URL='postgres://tally:test@127.0.0.1:55432/tally?sslmode=disable'
+go test -race ./...
+docker stop tally-test-postgres
+```
+
+集成测试覆盖并发预占、幂等竞争、事务回滚、据实结算、启动恢复、正负及零调差、证据与保守结算竞争，以及实例锁失效。CI 使用 PostgreSQL 17 强制执行这些测试、竞态检测、格式检查、静态检查和构建；六个端到端场景仍由上述验收脚本复现。

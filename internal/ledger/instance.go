@@ -54,12 +54,15 @@ func (s *Store) watchInstanceLock(conn *pgx.Conn) {
 	defer ticker.Stop()
 	for range ticker.C {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.lockMu.Lock()
 		err := conn.Ping(ctx)
+		closed := conn.IsClosed()
+		s.lockMu.Unlock()
 		cancel()
 		if s.closing.Load() {
 			return
 		}
-		if err != nil || conn.IsClosed() {
+		if err != nil || closed {
 			s.ready.Store(false)
 			close(s.lockLost)
 			return
@@ -101,10 +104,19 @@ func (s *Store) Close() {
 	s.ready.Store(false)
 	if s.lockConn != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.lockConn.Close(ctx)
+		_ = s.closeInstanceLock(ctx)
 		cancel()
 	}
 	s.pool.Close()
+}
+
+func (s *Store) closeInstanceLock(ctx context.Context) error {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.lockConn == nil {
+		return nil
+	}
+	return s.lockConn.Close(ctx)
 }
 
 func newBootID() string {

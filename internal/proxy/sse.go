@@ -44,6 +44,7 @@ func eventData(event []byte) (string, error) {
 	event = bytes.TrimRight(event, "\r\n")
 	lines := strings.FieldsFunc(string(event), func(r rune) bool { return r == '\n' || r == '\r' })
 	var data strings.Builder
+	dataFields := 0
 	for _, line := range lines {
 		if line == "" || strings.HasPrefix(line, ":") {
 			continue
@@ -56,10 +57,11 @@ func eventData(event []byte) (string, error) {
 			continue
 		}
 		value = strings.TrimPrefix(value, " ")
-		if data.Len() > 0 {
+		if dataFields > 0 {
 			data.WriteByte('\n')
 		}
 		data.WriteString(value)
+		dataFields++
 	}
 	return data.String(), nil
 }

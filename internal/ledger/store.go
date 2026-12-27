@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,7 @@ type Store struct {
 	pool              *pgxpool.Pool
 	queries           *db.Queries
 	projectID         string
+	lockMu            sync.Mutex
 	lockConn          *pgx.Conn
 	lockLost          chan struct{}
 	closing           atomic.Bool

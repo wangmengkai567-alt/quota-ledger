@@ -185,7 +185,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	if model.Provider == "bailian" || model.Provider == "mock" {
 		upstreamRequest.Header.Set("X-DashScope-Custom-Data", attemptID)
 	}
-	upstreamRequest.Header.Set("User-Agent", "tally-p4/1.0")
+	upstreamRequest.Header.Set("User-Agent", "tally-p5/1.0")
 
 	if err := h.ledger.BeginInFlight(ctx, requestID, attemptID, h.bootID); err != nil {
 		h.release(requestID, attemptID)
