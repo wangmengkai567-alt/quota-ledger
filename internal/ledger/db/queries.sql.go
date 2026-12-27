@@ -11,6 +11,55 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const adjustAttempt = `-- name: AdjustAttempt :one
+UPDATE request_attempt
+SET status = 'SETTLED', input_tokens = $2, output_tokens = $3,
+    actual_tokens = $4, charged_tokens = $4, updated_at = now()
+WHERE attempt_id = $1 AND status = 'CONSERVATIVE_SETTLED'
+RETURNING attempt_id
+`
+
+type AdjustAttemptParams struct {
+	AttemptID    string      `json:"attempt_id"`
+	InputTokens  pgtype.Int8 `json:"input_tokens"`
+	OutputTokens pgtype.Int8 `json:"output_tokens"`
+	ActualTokens pgtype.Int8 `json:"actual_tokens"`
+}
+
+func (q *Queries) AdjustAttempt(ctx context.Context, arg AdjustAttemptParams) (string, error) {
+	row := q.db.QueryRow(ctx, adjustAttempt,
+		arg.AttemptID,
+		arg.InputTokens,
+		arg.OutputTokens,
+		arg.ActualTokens,
+	)
+	var attempt_id string
+	err := row.Scan(&attempt_id)
+	return attempt_id, err
+}
+
+const adjustQuota = `-- name: AdjustQuota :one
+UPDATE project_quota
+SET charged_tokens = charged_tokens + $2
+WHERE project_id = $1 AND (
+    ($2 >= 0 AND charged_tokens <= 9223372036854775807 - $2)
+    OR ($2 < 0 AND charged_tokens >= -$2)
+)
+RETURNING project_id
+`
+
+type AdjustQuotaParams struct {
+	ProjectID     string `json:"project_id"`
+	ChargedTokens int64  `json:"charged_tokens"`
+}
+
+func (q *Queries) AdjustQuota(ctx context.Context, arg AdjustQuotaParams) (string, error) {
+	row := q.db.QueryRow(ctx, adjustQuota, arg.ProjectID, arg.ChargedTokens)
+	var project_id string
+	err := row.Scan(&project_id)
+	return project_id, err
+}
+
 const appendLedger = `-- name: AppendLedger :exec
 INSERT INTO quota_ledger (
     attempt_id, event_seq, event_type, frozen_delta, charged_delta, evidence_ref, actor
@@ -38,6 +87,39 @@ func (q *Queries) AppendLedger(ctx context.Context, arg AppendLedgerParams) erro
 		arg.Actor,
 	)
 	return err
+}
+
+const bindProviderRequestID = `-- name: BindProviderRequestID :one
+UPDATE request_attempt
+SET provider_request_id = $2, updated_at = now()
+WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2)
+RETURNING attempt_id
+`
+
+type BindProviderRequestIDParams struct {
+	AttemptID         string      `json:"attempt_id"`
+	ProviderRequestID pgtype.Text `json:"provider_request_id"`
+}
+
+func (q *Queries) BindProviderRequestID(ctx context.Context, arg BindProviderRequestIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, bindProviderRequestID, arg.AttemptID, arg.ProviderRequestID)
+	var attempt_id string
+	err := row.Scan(&attempt_id)
+	return attempt_id, err
+}
+
+const conservativeSettleAttempt = `-- name: ConservativeSettleAttempt :one
+UPDATE request_attempt
+SET status = 'CONSERVATIVE_SETTLED', charged_tokens = reserved_tokens, updated_at = now()
+WHERE attempt_id = $1 AND status = 'UNCERTAIN'
+RETURNING attempt_id
+`
+
+func (q *Queries) ConservativeSettleAttempt(ctx context.Context, attemptID string) (string, error) {
+	row := q.db.QueryRow(ctx, conservativeSettleAttempt, attemptID)
+	var attempt_id string
+	err := row.Scan(&attempt_id)
+	return attempt_id, err
 }
 
 const findAdmissionByKey = `-- name: FindAdmissionByKey :one
@@ -100,6 +182,29 @@ func (q *Queries) FindAdmissionByRequestID(ctx context.Context, arg FindAdmissio
 		&i.AttemptID,
 		&i.Status,
 	)
+	return i, err
+}
+
+const getAccountingMetrics = `-- name: GetAccountingMetrics :one
+SELECT
+    COALESCE(sum(a.charged_tokens) FILTER (WHERE a.status = 'SETTLED'), 0)::bigint AS confirmed_charged_tokens,
+    COALESCE(sum(a.charged_tokens) FILTER (WHERE a.status = 'CONSERVATIVE_SETTLED'), 0)::bigint AS conservative_charged_tokens,
+    COALESCE(sum(a.reserved_tokens) FILTER (WHERE a.status IN ('RESERVED', 'IN_FLIGHT', 'UNCERTAIN')), 0)::bigint AS unclosed_frozen_tokens
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1
+`
+
+type GetAccountingMetricsRow struct {
+	ConfirmedChargedTokens    int64 `json:"confirmed_charged_tokens"`
+	ConservativeChargedTokens int64 `json:"conservative_charged_tokens"`
+	UnclosedFrozenTokens      int64 `json:"unclosed_frozen_tokens"`
+}
+
+func (q *Queries) GetAccountingMetrics(ctx context.Context, projectID string) (GetAccountingMetricsRow, error) {
+	row := q.db.QueryRow(ctx, getAccountingMetrics, projectID)
+	var i GetAccountingMetricsRow
+	err := row.Scan(&i.ConfirmedChargedTokens, &i.ConservativeChargedTokens, &i.UnclosedFrozenTokens)
 	return i, err
 }
 
@@ -196,6 +301,35 @@ func (q *Queries) GetLedger(ctx context.Context, arg GetLedgerParams) (GetLedger
 	return i, err
 }
 
+const getProviderEvidence = `-- name: GetProviderEvidence :one
+SELECT provider, provider_account_scope, provider_request_id, attempt_id, source, recorded_at, input_tokens, output_tokens, total_tokens, created_at FROM provider_usage_evidence
+WHERE provider = $1 AND provider_account_scope = $2 AND provider_request_id = $3
+`
+
+type GetProviderEvidenceParams struct {
+	Provider             string `json:"provider"`
+	ProviderAccountScope string `json:"provider_account_scope"`
+	ProviderRequestID    string `json:"provider_request_id"`
+}
+
+func (q *Queries) GetProviderEvidence(ctx context.Context, arg GetProviderEvidenceParams) (ProviderUsageEvidence, error) {
+	row := q.db.QueryRow(ctx, getProviderEvidence, arg.Provider, arg.ProviderAccountScope, arg.ProviderRequestID)
+	var i ProviderUsageEvidence
+	err := row.Scan(
+		&i.Provider,
+		&i.ProviderAccountScope,
+		&i.ProviderRequestID,
+		&i.AttemptID,
+		&i.Source,
+		&i.RecordedAt,
+		&i.InputTokens,
+		&i.OutputTokens,
+		&i.TotalTokens,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getQuota = `-- name: GetQuota :one
 SELECT project_id, budget_tokens, frozen_tokens, charged_tokens,
        (budget_tokens - frozen_tokens - charged_tokens)::bigint AS net_tokens
@@ -288,6 +422,40 @@ func (q *Queries) InsertAttempt(ctx context.Context, arg InsertAttemptParams) er
 	return err
 }
 
+const insertProviderEvidence = `-- name: InsertProviderEvidence :exec
+INSERT INTO provider_usage_evidence (
+    provider, provider_account_scope, provider_request_id, attempt_id,
+    source, recorded_at, input_tokens, output_tokens, total_tokens
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+`
+
+type InsertProviderEvidenceParams struct {
+	Provider             string             `json:"provider"`
+	ProviderAccountScope string             `json:"provider_account_scope"`
+	ProviderRequestID    string             `json:"provider_request_id"`
+	AttemptID            string             `json:"attempt_id"`
+	Source               string             `json:"source"`
+	RecordedAt           pgtype.Timestamptz `json:"recorded_at"`
+	InputTokens          int64              `json:"input_tokens"`
+	OutputTokens         int64              `json:"output_tokens"`
+	TotalTokens          int64              `json:"total_tokens"`
+}
+
+func (q *Queries) InsertProviderEvidence(ctx context.Context, arg InsertProviderEvidenceParams) error {
+	_, err := q.db.Exec(ctx, insertProviderEvidence,
+		arg.Provider,
+		arg.ProviderAccountScope,
+		arg.ProviderRequestID,
+		arg.AttemptID,
+		arg.Source,
+		arg.RecordedAt,
+		arg.InputTokens,
+		arg.OutputTokens,
+		arg.TotalTokens,
+	)
+	return err
+}
+
 const insertRequest = `-- name: InsertRequest :exec
 INSERT INTO llm_request (
     request_id, project_id, idempotency_key, request_digest
@@ -309,6 +477,49 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) er
 		arg.RequestDigest,
 	)
 	return err
+}
+
+const listDueAttempts = `-- name: ListDueAttempts :many
+SELECT r.request_id, a.attempt_id, a.status
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1 AND (
+    (a.status IN ('RESERVED', 'IN_FLIGHT')
+        AND a.request_deadline + ($2::bigint * interval '1 microsecond') <= now())
+    OR (a.status = 'UNCERTAIN' AND a.reconcile_deadline <= now())
+)
+ORDER BY a.created_at, a.attempt_id
+`
+
+type ListDueAttemptsParams struct {
+	ProjectID string `json:"project_id"`
+	Column2   int64  `json:"column_2"`
+}
+
+type ListDueAttemptsRow struct {
+	RequestID string `json:"request_id"`
+	AttemptID string `json:"attempt_id"`
+	Status    string `json:"status"`
+}
+
+func (q *Queries) ListDueAttempts(ctx context.Context, arg ListDueAttemptsParams) ([]ListDueAttemptsRow, error) {
+	rows, err := q.db.Query(ctx, listDueAttempts, arg.ProjectID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDueAttemptsRow
+	for rows.Next() {
+		var i ListDueAttemptsRow
+		if err := rows.Scan(&i.RequestID, &i.AttemptID, &i.Status); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listLedgerEvents = `-- name: ListLedgerEvents :many
@@ -339,6 +550,46 @@ func (q *Queries) ListLedgerEvents(ctx context.Context, attemptID string) ([]Quo
 			&i.Actor,
 			&i.CreatedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStartupAttempts = `-- name: ListStartupAttempts :many
+SELECT r.request_id, a.attempt_id, a.status
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1 AND a.boot_id <> $2
+  AND a.status IN ('RESERVED', 'IN_FLIGHT', 'UNCERTAIN')
+ORDER BY a.created_at, a.attempt_id
+`
+
+type ListStartupAttemptsParams struct {
+	ProjectID string `json:"project_id"`
+	BootID    string `json:"boot_id"`
+}
+
+type ListStartupAttemptsRow struct {
+	RequestID string `json:"request_id"`
+	AttemptID string `json:"attempt_id"`
+	Status    string `json:"status"`
+}
+
+func (q *Queries) ListStartupAttempts(ctx context.Context, arg ListStartupAttemptsParams) ([]ListStartupAttemptsRow, error) {
+	rows, err := q.db.Query(ctx, listStartupAttempts, arg.ProjectID, arg.BootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStartupAttemptsRow
+	for rows.Next() {
+		var i ListStartupAttemptsRow
+		if err := rows.Scan(&i.RequestID, &i.AttemptID, &i.Status); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -481,10 +732,11 @@ func (q *Queries) NextEventSequence(ctx context.Context, attemptID string) (int3
 	return next_seq, err
 }
 
-const recordProviderRequestID = `-- name: RecordProviderRequestID :exec
+const recordProviderRequestID = `-- name: RecordProviderRequestID :one
 UPDATE request_attempt
 SET provider_request_id = $2, updated_at = now()
 WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2)
+RETURNING attempt_id
 `
 
 type RecordProviderRequestIDParams struct {
@@ -492,9 +744,11 @@ type RecordProviderRequestIDParams struct {
 	ProviderRequestID pgtype.Text `json:"provider_request_id"`
 }
 
-func (q *Queries) RecordProviderRequestID(ctx context.Context, arg RecordProviderRequestIDParams) error {
-	_, err := q.db.Exec(ctx, recordProviderRequestID, arg.AttemptID, arg.ProviderRequestID)
-	return err
+func (q *Queries) RecordProviderRequestID(ctx context.Context, arg RecordProviderRequestIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, recordProviderRequestID, arg.AttemptID, arg.ProviderRequestID)
+	var attempt_id string
+	err := row.Scan(&attempt_id)
+	return attempt_id, err
 }
 
 const recordProviderStreamID = `-- name: RecordProviderStreamID :exec
@@ -601,6 +855,7 @@ const settleQuota = `-- name: SettleQuota :one
 UPDATE project_quota
 SET frozen_tokens = frozen_tokens - $2, charged_tokens = charged_tokens + $3
 WHERE project_id = $1 AND frozen_tokens >= $2
+  AND $3 >= 0 AND charged_tokens <= 9223372036854775807 - $3
 RETURNING project_id
 `
 

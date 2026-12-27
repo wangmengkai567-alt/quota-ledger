@@ -26,6 +26,19 @@ type ProjectQuotum struct {
 	ChargedTokens int64  `json:"charged_tokens"`
 }
 
+type ProviderUsageEvidence struct {
+	Provider             string             `json:"provider"`
+	ProviderAccountScope string             `json:"provider_account_scope"`
+	ProviderRequestID    string             `json:"provider_request_id"`
+	AttemptID            string             `json:"attempt_id"`
+	Source               string             `json:"source"`
+	RecordedAt           pgtype.Timestamptz `json:"recorded_at"`
+	InputTokens          int64              `json:"input_tokens"`
+	OutputTokens         int64              `json:"output_tokens"`
+	TotalTokens          int64              `json:"total_tokens"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+}
+
 type QuotaLedger struct {
 	LedgerID     int64              `json:"ledger_id"`
 	AttemptID    string             `json:"attempt_id"`

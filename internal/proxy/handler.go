@@ -32,9 +32,10 @@ type Handler struct {
 	client   *http.Client
 	logger   *slog.Logger
 	bootID   string
+	runCtx   context.Context
 }
 
-func New(cfg config.Config, meter *metering.Registry, store *ledger.Store, logger *slog.Logger) *Handler {
+func New(cfg config.Config, meter *metering.Registry, store *ledger.Store, logger *slog.Logger, runCtx context.Context) *Handler {
 	models := make(map[string]config.Model, len(cfg.Models))
 	for _, model := range cfg.Models {
 		models[model.Name] = model
@@ -55,7 +56,7 @@ func New(cfg config.Config, meter *metering.Registry, store *ledger.Store, logge
 		Transport:     transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Handler{cfg: cfg, models: models, metering: meter, ledger: store, client: client, logger: logger, bootID: newRequestID()}
+	return &Handler{cfg: cfg, models: models, metering: meter, ledger: store, client: client, logger: logger, bootID: store.BootID(), runCtx: runCtx}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +82,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), h.cfg.RequestTimeout)
 	defer cancel()
+	stopInstanceCancellation := context.AfterFunc(h.runCtx, cancel)
+	defer stopInstanceCancellation()
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.cfg.MaxRequestBytes))
 	if err != nil {
@@ -161,20 +164,28 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 	requestID = admission.RequestID
 	attemptID = admission.AttemptID
 
-	upstreamRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(model.BaseURL, "/")+"/chat/completions", bytes.NewReader(request.Body))
+	upstreamBody, err := request.UpstreamBody(model.Provider)
+	if err != nil {
+		h.release(requestID, attemptID)
+		writeError(w, http.StatusInternalServerError, "upstream_configuration_error", "cannot adapt upstream request")
+		return
+	}
+	upstreamRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(model.BaseURL, "/")+"/chat/completions", bytes.NewReader(upstreamBody))
 	if err != nil {
 		h.release(requestID, attemptID)
 		writeError(w, http.StatusInternalServerError, "upstream_configuration_error", "cannot create upstream request")
 		return
 	}
-	upstreamRequest.Body = io.NopCloser(bytes.NewReader(request.Body))
+	upstreamRequest.Body = io.NopCloser(bytes.NewReader(upstreamBody))
 	upstreamRequest.GetBody = nil
-	upstreamRequest.ContentLength = int64(len(request.Body))
+	upstreamRequest.ContentLength = int64(len(upstreamBody))
 	upstreamRequest.Header.Set("Content-Type", "application/json")
 	upstreamRequest.Header.Set("Accept", "application/json, text/event-stream")
 	upstreamRequest.Header.Set("Authorization", "Bearer "+model.APIKey)
-	upstreamRequest.Header.Set("X-DashScope-Custom-Data", attemptID)
-	upstreamRequest.Header.Set("User-Agent", "tally-p2/1.0")
+	if model.Provider == "bailian" || model.Provider == "mock" {
+		upstreamRequest.Header.Set("X-DashScope-Custom-Data", attemptID)
+	}
+	upstreamRequest.Header.Set("User-Agent", "tally-p3/1.0")
 
 	if err := h.ledger.BeginInFlight(ctx, requestID, attemptID, h.bootID); err != nil {
 		h.release(requestID, attemptID)
@@ -194,6 +205,13 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	if !h.ledger.Ready() {
+		if err := h.uncertain(requestID, attemptID, ledger.ClientFailed); err == nil {
+			accounted = true
+		}
+		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "instance is no longer ready to send upstream")
+		return
+	}
 	response, err := h.client.Do(upstreamRequest)
 	if err != nil {
 		if r.Context().Err() == nil {

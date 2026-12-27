@@ -10,5 +10,5 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 go build -o /out/gateway ./cmd/gateway \
     && CGO_ENABLED=0 go build -o /out/mockupstream ./cmd/mockupstream
 COPY assets ./assets
-EXPOSE 8080 18081
+EXPOSE 8080 8081 18081
 ENTRYPOINT ["/out/gateway"]

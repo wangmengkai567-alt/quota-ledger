@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"tally/internal/auth"
 	"tally/internal/config"
 	"tally/internal/ledger"
 	"tally/internal/metering"
@@ -19,50 +21,107 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	cfg, err := config.Load()
-	if err != nil {
-		logger.Error("configuration failed", "error", err)
+	if err := run(logger); err != nil {
+		logger.Error("gateway stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func run(logger *slog.Logger) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("configuration failed: %w", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	meter := metering.New(cfg.Models)
 	for model, err := range meter.Unavailable() {
 		logger.Error("model metering disabled", "model", model, "error", err)
 	}
-	startupCtx, startupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	startupCtx, startupCancel := context.WithTimeout(runCtx, 30*time.Second)
 	store, err := ledger.Open(startupCtx, cfg.DatabaseURL, cfg.ProjectID, cfg.BudgetTokens)
 	startupCancel()
 	if err != nil {
-		logger.Error("ledger initialization failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("ledger initialization failed: %w", err)
 	}
 	defer store.Close()
+	lockCtx, lockCancel := context.WithTimeout(runCtx, cfg.InstanceLockTimeout)
+	bootID, err := store.AcquireInstanceLock(lockCtx)
+	lockCancel()
+	if err != nil {
+		return fmt.Errorf("instance lock failed: %w", err)
+	}
+	recoveryCtx, recoveryCancel := context.WithTimeout(runCtx, 30*time.Second)
+	err = store.RecoverStartup(recoveryCtx, cfg.ReconcileWindow, cfg.FinalizeGrace)
+	recoveryCancel()
+	if err != nil {
+		return fmt.Errorf("startup recovery failed: %w", err)
+	}
+	if err := store.MarkReady(); err != nil {
+		return err
+	}
+
+	gateway := proxy.New(cfg, meter, store, logger, runCtx)
+	businessHandler := auth.Bearer(cfg.BusinessToken, gateway)
 	mux := http.NewServeMux()
-	gateway := proxy.New(cfg, meter, store, logger)
-	mux.Handle("/v1/chat/completions", gateway)
-	mux.Handle("/api/ledger/", gateway)
+	mux.Handle("/v1/chat/completions", businessHandler)
+	mux.Handle("/api/ledger/", businessHandler)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "boot_id": bootID})
 	})
+	adminMux := http.NewServeMux()
+	adminMux.Handle("/api/ledger/", auth.Bearer(cfg.MaintenanceToken, http.HandlerFunc(gateway.ServeReconcile)))
+	adminMux.Handle("/metrics", auth.Bearer(cfg.MetricsToken, http.HandlerFunc(gateway.ServeMetrics)))
 	server := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           mux,
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      0,
-		IdleTimeout:       90 * time.Second,
+		Addr: cfg.Addr, Handler: mux, ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 0, IdleTimeout: 90 * time.Second,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
-	}()
-	logger.Info("gateway listening", "addr", cfg.Addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("server stopped", "error", err)
-		os.Exit(1)
+	adminServer := &http.Server{
+		Addr: cfg.AdminAddr, Handler: adminMux, ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second,
+	}
+	go runRecovery(runCtx, store, cfg, logger)
+	serverErrors := make(chan error, 2)
+	go func() { serverErrors <- server.ListenAndServe() }()
+	go func() { serverErrors <- adminServer.ListenAndServe() }()
+	logger.Info("gateway listening", "addr", cfg.Addr, "admin_addr", cfg.AdminAddr, "boot_id", bootID)
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case <-store.LockLost():
+		runErr = errors.New("PostgreSQL instance lock connection was lost")
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			runErr = fmt.Errorf("HTTP server failed: %w", err)
+		}
+	}
+	store.StopAdmission()
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer shutdownCancel()
+	_ = server.Shutdown(shutdownCtx)
+	_ = adminServer.Shutdown(shutdownCtx)
+	return runErr
+}
+
+func runRecovery(ctx context.Context, store *ledger.Store, cfg config.Config, logger *slog.Logger) {
+	ticker := time.NewTicker(cfg.RecoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			recoveryCtx, cancel := context.WithTimeout(ctx, cfg.AccountingTimeout)
+			if err := store.RecoverDue(recoveryCtx, cfg.ReconcileWindow, cfg.FinalizeGrace); err != nil && ctx.Err() == nil {
+				logger.Error("scheduled recovery failed", "error", err)
+			}
+			cancel()
+		}
 	}
 }

@@ -29,7 +29,11 @@ type Model struct {
 
 type Config struct {
 	Addr                  string
+	AdminAddr             string
 	DatabaseURL           string
+	BusinessToken         string
+	MaintenanceToken      string
+	MetricsToken          string
 	ProjectID             string
 	BudgetTokens          int64
 	Models                []Model
@@ -42,6 +46,9 @@ type Config struct {
 	RequestTimeout        time.Duration
 	AccountingTimeout     time.Duration
 	ReconcileWindow       time.Duration
+	FinalizeGrace         time.Duration
+	RecoveryInterval      time.Duration
+	InstanceLockTimeout   time.Duration
 	WriteTimeout          time.Duration
 	ReadHeaderTimeout     time.Duration
 	ShutdownTimeout       time.Duration
@@ -65,6 +72,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	whuInputMargin, err := int64Env("TALLY_WHU_INPUT_MARGIN_TOKENS", inputMargin)
+	if err != nil {
+		return Config{}, err
+	}
+	whuOutputMargin, err := int64Env("TALLY_WHU_OUTPUT_MARGIN_TOKENS", outputMargin)
+	if err != nil {
+		return Config{}, err
+	}
 	budget, err := int64Env("TALLY_BUDGET_TOKENS", 100000)
 	if err != nil {
 		return Config{}, err
@@ -72,12 +87,16 @@ func Load() (Config, error) {
 	if defaultOutput <= 0 || maxOutput < defaultOutput {
 		return Config{}, fmt.Errorf("invalid output token limits")
 	}
-	if inputMargin < 0 || outputMargin < 0 || budget < 0 {
+	if inputMargin < 0 || outputMargin < 0 || whuInputMargin < 0 || whuOutputMargin < 0 || budget < 0 {
 		return Config{}, fmt.Errorf("token margins and budget cannot be negative")
 	}
 
 	cfg := Config{
 		Addr:             env("TALLY_ADDR", ":8080"),
+		AdminAddr:        env("TALLY_ADMIN_ADDR", ":8081"),
+		BusinessToken:    env("TALLY_API_KEY", "local"),
+		MaintenanceToken: env("TALLY_MAINTENANCE_TOKEN", "maintenance"),
+		MetricsToken:     env("TALLY_METRICS_TOKEN", "metrics"),
 		DatabaseURL:      env("TALLY_DATABASE_URL", "postgres://tally:tally@127.0.0.1:5432/tally?sslmode=disable"),
 		ProjectID:        env("TALLY_PROJECT_ID", "default"),
 		BudgetTokens:     budget,
@@ -105,6 +124,17 @@ func Load() (Config, error) {
 				ThinkingOverhead: 0, InputMargin: inputMargin, OutputMargin: outputMargin,
 				DefaultOutput: defaultOutput, MaxOutput: maxOutput,
 			},
+			{
+				Name: "deepseek-flash", Provider: "whu",
+				ProviderAccountScope: env("TALLY_WHU_ACCOUNT_SCOPE", "whu-maas-default"),
+				BaseURL:              env("TALLY_WHU_BASE_URL", "https://maas.whu.edu.cn/v1"),
+				APIKey:               os.Getenv("WHU_MAAS_API_KEY"),
+				TokenizerPath:        env("TALLY_WHU_TOKENIZER_PATH", "assets/tokenizers/deepseek-flash/tokenizer.json"),
+				MeteringVersion:      env("TALLY_WHU_METERING_VERSION", "deepseek-v4-flash-6821d6a-recipe-935817c-tokcount-0.0.1"),
+				BaseOverhead:         3, SystemOverhead: 3, UserOverhead: 3, AssistantOverhead: 3,
+				ThinkingOverhead: 0, InputMargin: whuInputMargin, OutputMargin: whuOutputMargin,
+				DefaultOutput: defaultOutput, MaxOutput: maxOutput,
+			},
 		},
 	}
 	if cfg.ConnectTimeout, err = durationEnv("TALLY_CONNECT_TIMEOUT", 5*time.Second); err != nil {
@@ -125,6 +155,15 @@ func Load() (Config, error) {
 	if cfg.ReconcileWindow, err = durationEnv("TALLY_RECONCILE_WINDOW", 24*time.Hour); err != nil {
 		return Config{}, err
 	}
+	if cfg.FinalizeGrace, err = durationEnv("TALLY_FINALIZE_GRACE", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecoveryInterval, err = durationEnv("TALLY_RECOVERY_INTERVAL", 5*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.InstanceLockTimeout, err = durationEnv("TALLY_INSTANCE_LOCK_TIMEOUT", 15*time.Second); err != nil {
+		return Config{}, err
+	}
 	if cfg.WriteTimeout, err = durationEnv("TALLY_WRITE_TIMEOUT", 15*time.Second); err != nil {
 		return Config{}, err
 	}
@@ -141,6 +180,9 @@ func Load() (Config, error) {
 	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" || strings.TrimSpace(cfg.ProjectID) == "" {
 		return Config{}, fmt.Errorf("database URL and project ID are required")
+	}
+	if strings.TrimSpace(cfg.AdminAddr) == "" || cfg.BusinessToken == "" || cfg.MaintenanceToken == "" || cfg.MetricsToken == "" {
+		return Config{}, fmt.Errorf("admin address and access tokens are required")
 	}
 	return cfg, nil
 }

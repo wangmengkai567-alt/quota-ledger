@@ -2,10 +2,11 @@ package ledger
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,14 +16,18 @@ import (
 	"tally/internal/ledger/db"
 )
 
-//go:embed migrations/000001_init.up.sql
-var migration string
+//go:embed migrations/*.up.sql
+var migrations embed.FS
 
 var (
 	ErrInsufficientFunds   = errors.New("insufficient token quota")
 	ErrIdempotencyConflict = errors.New("idempotency key belongs to a different request")
 	ErrNotFound            = errors.New("request not found")
 	ErrInvalidTransition   = errors.New("invalid accounting state transition")
+	ErrNotReady            = errors.New("gateway instance is not ready")
+	ErrEvidenceConflict    = errors.New("usage evidence conflicts with the recorded attempt")
+	ErrInvalidEvidence     = errors.New("invalid usage evidence")
+	ErrUsageConflict       = errors.New("confirmed usage conflicts with the recorded usage")
 )
 
 const (
@@ -31,6 +36,7 @@ const (
 	StatusUncertain    = "UNCERTAIN"
 	StatusReleased     = "RELEASED"
 	StatusSettled      = "SETTLED"
+	StatusConservative = "CONSERVATIVE_SETTLED"
 	ClientPending      = "PENDING"
 	ClientCompleted    = "COMPLETED"
 	ClientDisconnected = "DISCONNECTED"
@@ -42,6 +48,11 @@ type Store struct {
 	pool      *pgxpool.Pool
 	queries   *db.Queries
 	projectID string
+	lockConn  *pgx.Conn
+	lockLost  chan struct{}
+	closing   atomic.Bool
+	ready     atomic.Bool
+	bootID    string
 }
 
 type ReserveParams struct {
@@ -140,11 +151,23 @@ func Open(ctx context.Context, databaseURL, projectID string, budget int64) (*St
 		pool.Close()
 		return nil, fmt.Errorf("connect PostgreSQL: %w", err)
 	}
-	if _, err := pool.Exec(ctx, migration); err != nil {
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("apply ledger schema: %w", err)
+		return nil, fmt.Errorf("read ledger migrations: %w", err)
 	}
-	store := &Store{pool: pool, queries: db.New(pool), projectID: projectID}
+	for _, entry := range entries {
+		migration, readErr := migrations.ReadFile("migrations/" + entry.Name())
+		if readErr != nil {
+			pool.Close()
+			return nil, fmt.Errorf("read ledger migration %s: %w", entry.Name(), readErr)
+		}
+		if _, execErr := pool.Exec(ctx, string(migration)); execErr != nil {
+			pool.Close()
+			return nil, fmt.Errorf("apply ledger migration %s: %w", entry.Name(), execErr)
+		}
+	}
+	store := &Store{pool: pool, queries: db.New(pool), projectID: projectID, lockLost: make(chan struct{})}
 	if err := store.queries.InitializeProject(ctx, db.InitializeProjectParams{ProjectID: projectID, BudgetTokens: budget}); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("initialize project quota: %w", err)
@@ -152,11 +175,10 @@ func Open(ctx context.Context, databaseURL, projectID string, budget int64) (*St
 	return store, nil
 }
 
-func (s *Store) Close() {
-	s.pool.Close()
-}
-
 func (s *Store) Reserve(ctx context.Context, params ReserveParams) (Admission, error) {
+	if !s.ready.Load() {
+		return Admission{}, ErrNotReady
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return Admission{}, err
@@ -218,6 +240,9 @@ func (s *Store) Reserve(ctx context.Context, params ReserveParams) (Admission, e
 }
 
 func (s *Store) BeginInFlight(ctx context.Context, requestID, attemptID, bootID string) error {
+	if !s.ready.Load() {
+		return ErrNotReady
+	}
 	tx, attempt, q, err := s.lockAttempt(ctx, requestID, attemptID)
 	if err != nil {
 		return err
@@ -284,33 +309,59 @@ func (s *Store) MarkUncertain(ctx context.Context, requestID, attemptID, clientR
 }
 
 func (s *Store) Settle(ctx context.Context, requestID, attemptID string, usage Usage) error {
-	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.InputTokens > math.MaxInt64-usage.OutputTokens || usage.TotalTokens != usage.InputTokens+usage.OutputTokens {
-		return errors.New("invalid usage")
-	}
 	tx, attempt, q, err := s.lockAttempt(ctx, requestID, attemptID)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if attempt.Status == StatusSettled {
-		return nil
-	}
-	if attempt.Status != StatusInFlight && attempt.Status != StatusUncertain {
-		return ErrInvalidTransition
-	}
-	if _, err := q.SettleQuota(ctx, db.SettleQuotaParams{ProjectID: s.projectID, FrozenTokens: attempt.ReservedTokens, ChargedTokens: usage.TotalTokens}); err != nil {
-		return err
-	}
-	if _, err := q.SettleAttempt(ctx, db.SettleAttemptParams{
-		AttemptID: attemptID, InputTokens: nullableInt(usage.InputTokens),
-		OutputTokens: nullableInt(usage.OutputTokens), ActualTokens: nullableInt(usage.TotalTokens),
-	}); err != nil {
-		return err
-	}
-	if err := appendEvent(ctx, q, attemptID, "SETTLED_DIRECT", -attempt.ReservedTokens, usage.TotalTokens, "upstream_response"); err != nil {
+	if _, err := s.applyUsage(ctx, q, attempt, usage, "upstream_response", "gateway"); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Store) applyUsage(ctx context.Context, q *db.Queries, attempt db.RequestAttempt, usage Usage, evidenceRef, actor string) (int64, error) {
+	if !validUsage(usage) {
+		return 0, ErrInvalidEvidence
+	}
+	if attempt.Status == StatusSettled {
+		if !attempt.ActualTokens.Valid || attempt.InputTokens.Int64 != usage.InputTokens || attempt.OutputTokens.Int64 != usage.OutputTokens || attempt.ActualTokens.Int64 != usage.TotalTokens {
+			return 0, ErrUsageConflict
+		}
+		return 0, nil
+	}
+	switch attempt.Status {
+	case StatusInFlight, StatusUncertain:
+		if _, err := q.SettleQuota(ctx, db.SettleQuotaParams{ProjectID: s.projectID, FrozenTokens: attempt.ReservedTokens, ChargedTokens: usage.TotalTokens}); err != nil {
+			return 0, err
+		}
+		if _, err := q.SettleAttempt(ctx, db.SettleAttemptParams{
+			AttemptID: attempt.AttemptID, InputTokens: nullableInt(usage.InputTokens),
+			OutputTokens: nullableInt(usage.OutputTokens), ActualTokens: nullableInt(usage.TotalTokens),
+		}); err != nil {
+			return 0, err
+		}
+		return usage.TotalTokens, appendEventActor(ctx, q, attempt.AttemptID, "SETTLED_DIRECT", -attempt.ReservedTokens, usage.TotalTokens, evidenceRef, actor)
+	case StatusConservative:
+		adjustment := usage.TotalTokens - attempt.ReservedTokens
+		if _, err := q.AdjustQuota(ctx, db.AdjustQuotaParams{ProjectID: s.projectID, ChargedTokens: adjustment}); err != nil {
+			return 0, err
+		}
+		if _, err := q.AdjustAttempt(ctx, db.AdjustAttemptParams{
+			AttemptID: attempt.AttemptID, InputTokens: nullableInt(usage.InputTokens),
+			OutputTokens: nullableInt(usage.OutputTokens), ActualTokens: nullableInt(usage.TotalTokens),
+		}); err != nil {
+			return 0, err
+		}
+		return adjustment, appendEventActor(ctx, q, attempt.AttemptID, "ADJUSTED", 0, adjustment, evidenceRef, actor)
+	default:
+		return 0, ErrInvalidTransition
+	}
+}
+
+func validUsage(usage Usage) bool {
+	return usage.InputTokens >= 0 && usage.OutputTokens >= 0 && usage.TotalTokens >= 0 &&
+		usage.InputTokens <= math.MaxInt64-usage.OutputTokens && usage.TotalTokens == usage.InputTokens+usage.OutputTokens
 }
 
 func (s *Store) SetClientResult(ctx context.Context, requestID, result string) error {
@@ -321,7 +372,11 @@ func (s *Store) RecordProviderRequestID(ctx context.Context, attemptID, value st
 	if value == "" {
 		return nil
 	}
-	return s.queries.RecordProviderRequestID(ctx, db.RecordProviderRequestIDParams{AttemptID: attemptID, ProviderRequestID: text(value)})
+	_, err := s.queries.RecordProviderRequestID(ctx, db.RecordProviderRequestIDParams{AttemptID: attemptID, ProviderRequestID: text(value)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrEvidenceConflict
+	}
+	return err
 }
 
 func (s *Store) RecordProviderStreamID(ctx context.Context, attemptID, value string) error {
@@ -422,6 +477,10 @@ func (s *Store) updateClientResult(ctx context.Context, q *db.Queries, requestID
 }
 
 func appendEvent(ctx context.Context, q *db.Queries, attemptID, eventType string, frozenDelta, chargedDelta int64, evidence string) error {
+	return appendEventActor(ctx, q, attemptID, eventType, frozenDelta, chargedDelta, evidence, "gateway")
+}
+
+func appendEventActor(ctx context.Context, q *db.Queries, attemptID, eventType string, frozenDelta, chargedDelta int64, evidence, actor string) error {
 	sequence, err := q.NextEventSequence(ctx, attemptID)
 	if err != nil {
 		return err
@@ -429,7 +488,7 @@ func appendEvent(ctx context.Context, q *db.Queries, attemptID, eventType string
 	return q.AppendLedger(ctx, db.AppendLedgerParams{
 		AttemptID: attemptID, EventSeq: sequence, EventType: eventType,
 		FrozenDelta: frozenDelta, ChargedDelta: chargedDelta,
-		EvidenceRef: nullableText(stringValue(evidence)), Actor: "gateway",
+		EvidenceRef: nullableText(stringValue(evidence)), Actor: actor,
 	})
 }
 

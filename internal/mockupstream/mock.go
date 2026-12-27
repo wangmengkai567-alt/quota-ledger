@@ -22,6 +22,8 @@ type LastRequest struct {
 	Stream                bool   `json:"stream"`
 	IncludeUsage          bool   `json:"include_usage"`
 	MaxCompletionTokens   int64  `json:"max_completion_tokens"`
+	MaxTokens             int64  `json:"max_tokens"`
+	ThinkingType          string `json:"thinking_type"`
 	AuthorizationAccepted bool   `json:"authorization_accepted"`
 	CustomData            string `json:"custom_data"`
 	IdempotencyForwarded  bool   `json:"idempotency_forwarded"`
@@ -82,7 +84,11 @@ func (h *Handler) completions(w http.ResponseWriter, r *http.Request) {
 		Model               string `json:"model"`
 		Stream              bool   `json:"stream"`
 		MaxCompletionTokens int64  `json:"max_completion_tokens"`
-		StreamOptions       struct {
+		MaxTokens           int64  `json:"max_tokens"`
+		Thinking            struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+		StreamOptions struct {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
 	}
@@ -92,7 +98,8 @@ func (h *Handler) completions(w http.ResponseWriter, r *http.Request) {
 	}
 	last := LastRequest{
 		Model: request.Model, Stream: request.Stream, IncludeUsage: request.StreamOptions.IncludeUsage,
-		MaxCompletionTokens:   request.MaxCompletionTokens,
+		MaxCompletionTokens: request.MaxCompletionTokens,
+		MaxTokens:           request.MaxTokens, ThinkingType: request.Thinking.Type,
 		AuthorizationAccepted: r.Header.Get("Authorization") == "Bearer "+h.apiKey,
 		CustomData:            r.Header.Get("X-DashScope-Custom-Data"),
 		IdempotencyForwarded:  r.Header.Get("Idempotency-Key") != "",

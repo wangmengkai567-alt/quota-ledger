@@ -21,6 +21,7 @@ type Request struct {
 	Messages       []Message
 	Stream         bool
 	EnableThinking bool
+	ThinkingSet    bool
 	UsageRequested bool
 	OutputTokens   int64
 	Digest         string
@@ -50,7 +51,7 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 		"max_completion_tokens": true, "temperature": true, "top_p": true,
 		"n": true, "stop": true, "presence_penalty": true, "frequency_penalty": true,
 		"logit_bias": true, "seed": true, "stream_options": true,
-		"enable_thinking": true, "response_format": true, "user": true,
+		"enable_thinking": true, "thinking": true, "response_format": true, "user": true,
 	}
 	for name := range fields {
 		if !allowed[name] {
@@ -78,6 +79,26 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 	thinking, err := optionalBool(fields, "enable_thinking")
 	if err != nil {
 		return Request{}, err
+	}
+	_, thinkingSet := fields["enable_thinking"]
+	if value, exists := fields["thinking"]; exists {
+		if thinkingSet {
+			return Request{}, errors.New("enable_thinking and thinking cannot both be set")
+		}
+		options, ok := value.(map[string]any)
+		if !ok || len(options) != 1 {
+			return Request{}, errors.New("thinking must be an object containing only type")
+		}
+		kind, ok := options["type"].(string)
+		if !ok || (kind != "enabled" && kind != "disabled") {
+			return Request{}, errors.New("thinking.type must be enabled or disabled")
+		}
+		thinking = kind == "enabled"
+		thinkingSet = true
+		delete(fields, "thinking")
+	}
+	if thinkingSet {
+		fields["enable_thinking"] = thinking
 	}
 	if n, exists := fields["n"]; exists {
 		number, ok := n.(json.Number)
@@ -139,10 +160,37 @@ func Parse(body []byte, defaultOutput, maxOutput int64) (Request, error) {
 		return Request{}, fmt.Errorf("normalize request: %w", err)
 	}
 	return Request{
-		Model: model, Messages: messages, Stream: stream, EnableThinking: thinking,
+		Model: model, Messages: messages, Stream: stream, EnableThinking: thinking, ThinkingSet: thinkingSet,
 		UsageRequested: usageRequested, OutputTokens: output,
 		Digest: fmt.Sprintf("%x", digest), Body: normalized,
 	}, nil
+}
+
+func (r Request) UpstreamBody(provider string) ([]byte, error) {
+	if provider != "whu" {
+		return r.Body, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(r.Body))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("adapt WHU request: %w", err)
+	}
+	delete(fields, "max_completion_tokens")
+	fields["max_tokens"] = r.OutputTokens
+	delete(fields, "enable_thinking")
+	if r.ThinkingSet {
+		kind := "disabled"
+		if r.EnableThinking {
+			kind = "enabled"
+		}
+		fields["thinking"] = map[string]any{"type": kind}
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("adapt WHU request: %w", err)
+	}
+	return body, nil
 }
 
 func parseMessages(value any) ([]Message, error) {

@@ -96,12 +96,14 @@ RETURNING attempt_id;
 UPDATE project_quota
 SET frozen_tokens = frozen_tokens - $2, charged_tokens = charged_tokens + $3
 WHERE project_id = $1 AND frozen_tokens >= $2
+  AND $3 >= 0 AND charged_tokens <= 9223372036854775807 - $3
 RETURNING project_id;
 
--- name: RecordProviderRequestID :exec
+-- name: RecordProviderRequestID :one
 UPDATE request_attempt
 SET provider_request_id = $2, updated_at = now()
-WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2);
+WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2)
+RETURNING attempt_id;
 
 -- name: RecordProviderStreamID :exec
 UPDATE request_attempt
@@ -140,3 +142,69 @@ ORDER BY event_seq;
 SELECT project_id, budget_tokens, frozen_tokens, charged_tokens,
        (budget_tokens - frozen_tokens - charged_tokens)::bigint AS net_tokens
 FROM project_quota WHERE project_id = $1;
+
+-- name: ConservativeSettleAttempt :one
+UPDATE request_attempt
+SET status = 'CONSERVATIVE_SETTLED', charged_tokens = reserved_tokens, updated_at = now()
+WHERE attempt_id = $1 AND status = 'UNCERTAIN'
+RETURNING attempt_id;
+
+-- name: AdjustAttempt :one
+UPDATE request_attempt
+SET status = 'SETTLED', input_tokens = $2, output_tokens = $3,
+    actual_tokens = $4, charged_tokens = $4, updated_at = now()
+WHERE attempt_id = $1 AND status = 'CONSERVATIVE_SETTLED'
+RETURNING attempt_id;
+
+-- name: AdjustQuota :one
+UPDATE project_quota
+SET charged_tokens = charged_tokens + $2
+WHERE project_id = $1 AND (
+    ($2 >= 0 AND charged_tokens <= 9223372036854775807 - $2)
+    OR ($2 < 0 AND charged_tokens >= -$2)
+)
+RETURNING project_id;
+
+-- name: ListStartupAttempts :many
+SELECT r.request_id, a.attempt_id, a.status
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1 AND a.boot_id <> $2
+  AND a.status IN ('RESERVED', 'IN_FLIGHT', 'UNCERTAIN')
+ORDER BY a.created_at, a.attempt_id;
+
+-- name: ListDueAttempts :many
+SELECT r.request_id, a.attempt_id, a.status
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1 AND (
+    (a.status IN ('RESERVED', 'IN_FLIGHT')
+        AND a.request_deadline + ($2::bigint * interval '1 microsecond') <= now())
+    OR (a.status = 'UNCERTAIN' AND a.reconcile_deadline <= now())
+)
+ORDER BY a.created_at, a.attempt_id;
+
+-- name: GetProviderEvidence :one
+SELECT * FROM provider_usage_evidence
+WHERE provider = $1 AND provider_account_scope = $2 AND provider_request_id = $3;
+
+-- name: InsertProviderEvidence :exec
+INSERT INTO provider_usage_evidence (
+    provider, provider_account_scope, provider_request_id, attempt_id,
+    source, recorded_at, input_tokens, output_tokens, total_tokens
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+
+-- name: BindProviderRequestID :one
+UPDATE request_attempt
+SET provider_request_id = $2, updated_at = now()
+WHERE attempt_id = $1 AND (provider_request_id IS NULL OR provider_request_id = $2)
+RETURNING attempt_id;
+
+-- name: GetAccountingMetrics :one
+SELECT
+    COALESCE(sum(a.charged_tokens) FILTER (WHERE a.status = 'SETTLED'), 0)::bigint AS confirmed_charged_tokens,
+    COALESCE(sum(a.charged_tokens) FILTER (WHERE a.status = 'CONSERVATIVE_SETTLED'), 0)::bigint AS conservative_charged_tokens,
+    COALESCE(sum(a.reserved_tokens) FILTER (WHERE a.status IN ('RESERVED', 'IN_FLIGHT', 'UNCERTAIN')), 0)::bigint AS unclosed_frozen_tokens
+FROM llm_request r
+JOIN request_attempt a ON a.request_id = r.request_id
+WHERE r.project_id = $1;

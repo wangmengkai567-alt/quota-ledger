@@ -7,9 +7,10 @@ from openai import APIStatusError, OpenAI
 
 
 base_url = os.getenv("TALLY_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+api_key = os.getenv("TALLY_API_KEY", "local")
 client = OpenAI(
     base_url=base_url + "/v1",
-    api_key=os.getenv("TALLY_API_KEY", "local"),
+    api_key=api_key,
     max_retries=0,
 )
 idempotency_key = str(uuid.uuid4())
@@ -22,7 +23,10 @@ body = {
 
 
 def show_ledger(path):
-    with urllib.request.urlopen(base_url + path) as response:
+    request = urllib.request.Request(
+        base_url + path, headers={"Authorization": "Bearer " + api_key}
+    )
+    with urllib.request.urlopen(request) as response:
         print(json.load(response))
 
 

@@ -1,0 +1,13 @@
+{
+  "source": "https://github.com/deepseek-ai/deepseek-recipe/tree/935817c66f5d6e64838f419692545f06787e485f/static/tokenizers/v41",
+  "files": {
+    "tokenizer.json": "https://raw.githubusercontent.com/deepseek-ai/deepseek-recipe/935817c66f5d6e64838f419692545f06787e485f/static/tokenizers/v41/tokenizer.json",
+    "LICENSE": "https://raw.githubusercontent.com/deepseek-ai/deepseek-recipe/935817c66f5d6e64838f419692545f06787e485f/static/tokenizers/LICENSE"
+  },
+  "revision": "935817c66f5d6e64838f419692545f06787e485f",
+  "upstream_model": "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+  "upstream_revision": "6821d6ad3681a4b137b066b76094fa82ebd0a380",
+  "tokenizer_sha256": "81f64d1248a68ce3663e07ab3ee48b851e5df0e32d27cb98e4c9a268151e8d99",
+  "counter": "github.com/sokolovb/tokcount v0.0.1",
+  "license": "MIT"
+}
