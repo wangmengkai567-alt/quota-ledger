@@ -1,0 +1,141 @@
+# Tally
+
+Tally 是单实例、单项目的 OpenAI Chat Completions 兼容网关。它在调用上游前原子冻结 token 预算，按可信的逐笔用量结算；缺少用量时保留待对账记录，支持超时保守扣减和迟到证据调差。数据库是唯一的余额来源，网关不保存提示词或回答原文。
+
+## 从干净环境启动
+
+前提：Docker Engine 与 Docker Compose v2。运行 Python 示例另需 Python 3.10+。
+
+```bash
+cp .env.example .env             # Windows PowerShell: Copy-Item .env.example .env
+docker compose up --detach --build
+docker compose ps
+curl http://127.0.0.1:8080/healthz
+```
+
+Compose 启动 PostgreSQL 17、可控模拟上游和网关。默认业务端口为 `8080`，独立管理端口为 `8081`，模拟上游管理端口为 `18081`，均只绑定 `127.0.0.1`；PostgreSQL 不暴露到宿主机。数据保存在命名卷 `postgres-data` 中。
+
+默认令牌只用于本机体验。部署到共享环境前，必须在 `.env` 中更换 `TALLY_API_KEY`、`TALLY_MAINTENANCE_TOKEN`、`TALLY_METRICS_TOKEN` 和 `POSTGRES_PASSWORD`。`.env` 已被 Git 忽略，不要提交真实凭证。
+
+停止服务但保留账本：
+
+```bash
+docker compose down
+```
+
+仅在确定要永久删除本项目本地账本时使用 `docker compose down --volumes`。
+
+## 调用示例
+
+安装 Python SDK 并运行流式示例：
+
+```bash
+python -m pip install openai
+python examples/client.py
+```
+
+示例显式设置 `max_retries=0`，为逻辑调用生成 UUID `Idempotency-Key`，读取 `X-Request-Id`，再查询账本。同一次提交需要重提时必须复用原键；网关不保存历史回答，不能重放响应。
+
+也可以直接调用：
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer local" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5f0a49ed-164f-4a76-a2ed-3a7f7b6855f2" \
+  -d '{"model":"mock-qwen","messages":[{"role":"user","content":"你好"}],"stream":false,"max_completion_tokens":64}'
+```
+
+业务凭证可调用模型并查询 `GET /api/ledger/{request_id}`。重复请求返回 `409` 和 `ledger_url`，同键不同内容返回 `422`，余额不足返回 `402`。修正余额不足后可复用原键。
+
+### 接入真实服务商
+
+在 `.env` 中配置需要的凭证，然后重新创建网关：
+
+```dotenv
+DASHSCOPE_API_KEY=replace-with-bailian-key
+WHU_MAAS_API_KEY=replace-with-whu-key
+```
+
+```bash
+docker compose up --detach --force-recreate gateway
+```
+
+百炼模型名为 `qwen3.8-flash`，武大模型名为 `deepseek-flash`。未配置凭证的模型返回 `503`，不会退回模拟上游。真实调用与模拟调用必须分别记录；当前默认估算余量仍需按实现方案的小样本流程校准。
+
+## 端口与权限
+
+| 地址 | 凭证 | 用途 |
+|---|---|---|
+| `POST :8080/v1/chat/completions` | 业务 Bearer 令牌 | 发起非流式或流式调用 |
+| `GET :8080/api/ledger/{request_id}` | 业务 Bearer 令牌 | 查询本项目请求账本 |
+| `POST :8081/api/ledger/{request_id}/reconcile` | 维护者 Bearer 令牌 | 导入已核实的逐笔服务商证据 |
+| `GET :8081/metrics` | 监控 Bearer 令牌 | 读取余额、账务状态及耗时指标 |
+| `GET :8080/healthz` | 无 | 本机健康检查 |
+
+`/metrics` 导出预算、冻结、净扣、可用额、欠额，以及预占、结算和项目行锁等待的累计秒数与次数。耗时差值除以次数差值可得到区间均值。
+
+网关使用 PostgreSQL 会话锁保证单实例运行。**不要用 Compose 或多副本编排同时扩展多个网关实例。** 重启时不会根据数据库状态补发上游请求。
+
+## P4 模拟验收
+
+验收脚本只使用 Python 标准库。以下命令使用独立 Compose 项目 `tally-p4`、独立端口 `18080`–`18082` 和独立数据卷，不读取或删除默认项目的账本：
+
+```bash
+python examples/acceptance.py --scenario all --output bin/p4-acceptance.json
+```
+
+它覆盖：
+
+- 100 路并发抢 10,000 token：10 笔准入、90 笔拒绝、上游仅收到 10 次；
+- 思考阶段断流、待对账和模拟逐笔审计导入；
+- `RESERVED`、`IN_FLIGHT`、已结算三条崩溃恢复路径及重复重启；
+- 400 token 保守扣减、168 token 迟到证据退差 232、重复证据和到期竞争；
+- 同键并发、余额不足后原键复用，以及结算提交前阻止最终用量和 `[DONE]` 提前发送。
+
+可单独运行 `--scenario concurrency|disconnect|recovery|late-evidence|idempotency|blocked-trailer`。默认结束后清理独立项目；调试时加 `--keep` 保留最后一个场景。
+
+崩溃场景用数据库状态夹具表示预占后、取得发送权后和已提交结算三个故障点，再向网关发送 `SIGKILL`；它不会为了构造故障而补发模型请求。
+
+### 真实断流的两步验收
+
+真实百炼或武大验收不能使用模拟证据替代。先在隔离项目中发起断流并保留现场：
+
+```bash
+python examples/acceptance.py --scenario disconnect --model qwen3.8-flash --keep
+```
+
+脚本在收到思考分片后断开，输出原 `request_id`，并在用量仍未知时以失败状态停止，等待真实审计记录。按该请求的尝试 ID、服务商、账户范围和上游请求 ID 核实审计 JSON，保存为 `evidence.json`，然后导入原现场，不会再次调用模型：
+
+```bash
+python examples/acceptance.py --scenario disconnect --model qwen3.8-flash \
+  --request-id 原请求ID --evidence evidence.json
+```
+
+武大使用 `--model deepseek-flash`。缺少逐笔证据时，真实用量必须保持为空，不得用账户汇总差值入账。
+
+## 同机性能对照
+
+先启动一套干净默认环境，再运行：
+
+```bash
+docker compose up --detach --build
+python examples/benchmark.py --requests 200 --warmup 20 --concurrency 20 \
+  --chunk-delay-ms 20 --output bin/p4-benchmark.json
+```
+
+脚本在相同机器、相同模拟上游和分片节奏下，分别测量直连与经网关转发。报告样本量、并发、失败率、吞吐、首正文及端到端延迟的均值和 P50/P95/P99，并计算预占、结算和项目行锁等待均值。取消后的资源回收单独测量，不计入吞吐样本。
+
+这些数字只代表可控模拟上游，不能写成真实模型吞吐。本机验收数据见 `docs/P4验收报告.md`。
+
+## 开发检查
+
+```bash
+go fmt ./...
+go test ./...
+go vet ./...
+go build ./cmd/gateway ./cmd/mockupstream
+docker compose config --quiet
+```
+
+项目当前没有 Go 单元测试文件；`go test` 主要执行编译检查。可持续复现的端到端检查由上述验收脚本提供。

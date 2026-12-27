@@ -45,14 +45,17 @@ const (
 )
 
 type Store struct {
-	pool      *pgxpool.Pool
-	queries   *db.Queries
-	projectID string
-	lockConn  *pgx.Conn
-	lockLost  chan struct{}
-	closing   atomic.Bool
-	ready     atomic.Bool
-	bootID    string
+	pool              *pgxpool.Pool
+	queries           *db.Queries
+	projectID         string
+	lockConn          *pgx.Conn
+	lockLost          chan struct{}
+	closing           atomic.Bool
+	ready             atomic.Bool
+	bootID            string
+	reservationTiming timingMetric
+	settlementTiming  timingMetric
+	projectLockTiming timingMetric
 }
 
 type ReserveParams struct {
@@ -176,6 +179,8 @@ func Open(ctx context.Context, databaseURL, projectID string, budget int64) (*St
 }
 
 func (s *Store) Reserve(ctx context.Context, params ReserveParams) (Admission, error) {
+	started := time.Now()
+	defer func() { s.reservationTiming.observe(started) }()
 	if !s.ready.Load() {
 		return Admission{}, ErrNotReady
 	}
@@ -185,7 +190,7 @@ func (s *Store) Reserve(ctx context.Context, params ReserveParams) (Admission, e
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	q := s.queries.WithTx(tx)
-	if _, err := q.LockProjectQuota(ctx, s.projectID); err != nil {
+	if err := s.lockProject(ctx, q); err != nil {
 		return Admission{}, err
 	}
 	key := nullableText(params.IdempotencyKey)
@@ -309,6 +314,8 @@ func (s *Store) MarkUncertain(ctx context.Context, requestID, attemptID, clientR
 }
 
 func (s *Store) Settle(ctx context.Context, requestID, attemptID string, usage Usage) error {
+	started := time.Now()
+	defer func() { s.settlementTiming.observe(started) }()
 	tx, attempt, q, err := s.lockAttempt(ctx, requestID, attemptID)
 	if err != nil {
 		return err
@@ -446,6 +453,13 @@ func (s *Store) GetQuota(ctx context.Context) (Quota, error) {
 	}, nil
 }
 
+func (s *Store) lockProject(ctx context.Context, q *db.Queries) error {
+	started := time.Now()
+	_, err := q.LockProjectQuota(ctx, s.projectID)
+	s.projectLockTiming.observe(started)
+	return err
+}
+
 func (s *Store) lockAttempt(ctx context.Context, requestID, attemptID string) (pgx.Tx, db.RequestAttempt, *db.Queries, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -456,7 +470,7 @@ func (s *Store) lockAttempt(ctx context.Context, requestID, attemptID string) (p
 		_ = tx.Rollback(context.Background())
 		return nil, db.RequestAttempt{}, nil, err
 	}
-	if _, err := q.LockProjectQuota(ctx, s.projectID); err != nil {
+	if err := s.lockProject(ctx, q); err != nil {
 		return fail(err)
 	}
 	if _, err := q.LockRequest(ctx, db.LockRequestParams{ProjectID: s.projectID, RequestID: requestID}); err != nil {

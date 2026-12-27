@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tally}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tally}
+      POSTGRES_DB: ${POSTGRES_DB:-tally}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tally} -d ${POSTGRES_DB:-tally}"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  mock:
+    build: .
+    entrypoint: ["/out/mockupstream"]
+    environment:
+      MOCK_ADDR: :18081
+      MOCK_API_KEY: ${MOCK_API_KEY:-mock-key}
+      MOCK_SCENARIO: ${MOCK_SCENARIO:-normal}
+      MOCK_CHUNK_DELAY_MS: ${MOCK_CHUNK_DELAY_MS:-0}
+      MOCK_CHUNK_BYTES: ${MOCK_CHUNK_BYTES:-0}
+    ports:
+      - "${TALLY_BIND_ADDR:-127.0.0.1}:${TALLY_MOCK_PORT:-18081}:18081"
+
+  gateway:
+    build: .
+    init: true
+    environment:
+      TALLY_DATABASE_URL: postgres://${POSTGRES_USER:-tally}:${POSTGRES_PASSWORD:-tally}@postgres:5432/${POSTGRES_DB:-tally}?sslmode=disable
+      TALLY_API_KEY: ${TALLY_API_KEY:-local}
+      TALLY_MAINTENANCE_TOKEN: ${TALLY_MAINTENANCE_TOKEN:-maintenance}
+      TALLY_METRICS_TOKEN: ${TALLY_METRICS_TOKEN:-metrics}
+      TALLY_PROJECT_ID: ${TALLY_PROJECT_ID:-default}
+      TALLY_BUDGET_TOKENS: ${TALLY_BUDGET_TOKENS:-100000}
+      TALLY_MOCK_BASE_URL: http://mock:18081/v1
+      MOCK_API_KEY: ${MOCK_API_KEY:-mock-key}
+      TALLY_DEFAULT_OUTPUT_TOKENS: ${TALLY_DEFAULT_OUTPUT_TOKENS:-1024}
+      TALLY_MAX_OUTPUT_TOKENS: ${TALLY_MAX_OUTPUT_TOKENS:-32768}
+      TALLY_INPUT_MARGIN_TOKENS: ${TALLY_INPUT_MARGIN_TOKENS:-32}
+      TALLY_OUTPUT_MARGIN_TOKENS: ${TALLY_OUTPUT_MARGIN_TOKENS:-10}
+      TALLY_RECONCILE_WINDOW: ${TALLY_RECONCILE_WINDOW:-24h}
+      TALLY_FINALIZE_GRACE: ${TALLY_FINALIZE_GRACE:-30s}
+      TALLY_RECOVERY_INTERVAL: ${TALLY_RECOVERY_INTERVAL:-5s}
+      TALLY_REQUEST_TIMEOUT: ${TALLY_REQUEST_TIMEOUT:-10m}
+      TALLY_ACCOUNTING_TIMEOUT: ${TALLY_ACCOUNTING_TIMEOUT:-10s}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      WHU_MAAS_API_KEY: ${WHU_MAAS_API_KEY:-}
+      TALLY_BAILIAN_BASE_URL: ${TALLY_BAILIAN_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      TALLY_WHU_BASE_URL: ${TALLY_WHU_BASE_URL:-https://maas.whu.edu.cn/v1}
+    ports:
+      - "${TALLY_BIND_ADDR:-127.0.0.1}:${TALLY_PORT:-8080}:8080"
+      - "${TALLY_BIND_ADDR:-127.0.0.1}:${TALLY_ADMIN_PORT:-8081}:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock:
+        condition: service_started
+
+volumes:
+  postgres-data:

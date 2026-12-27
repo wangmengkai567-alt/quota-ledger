@@ -71,9 +71,16 @@ func (h *Handler) ServeMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "accounting_unavailable", "cannot read accounting metrics")
 		return
 	}
+	timings := h.ledger.TimingMetrics()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = fmt.Fprintf(w,
-		"tally_confirmed_charged_tokens %d\n"+
+		"tally_reservation_duration_seconds_sum %.9f\n"+
+			"tally_reservation_duration_seconds_count %d\n"+
+			"tally_settlement_duration_seconds_sum %.9f\n"+
+			"tally_settlement_duration_seconds_count %d\n"+
+			"tally_project_lock_wait_seconds_sum %.9f\n"+
+			"tally_project_lock_wait_seconds_count %d\n"+
+			"tally_confirmed_charged_tokens %d\n"+
 			"tally_conservative_charged_tokens %d\n"+
 			"tally_unclosed_frozen_tokens %d\n"+
 			"tally_budget_tokens %d\n"+
@@ -82,6 +89,9 @@ func (h *Handler) ServeMetrics(w http.ResponseWriter, r *http.Request) {
 			"tally_net_tokens %d\n"+
 			"tally_available_tokens %d\n"+
 			"tally_debt_tokens %d\n",
+		float64(timings.ReservationNanoseconds)/1e9, timings.ReservationCount,
+		float64(timings.SettlementNanoseconds)/1e9, timings.SettlementCount,
+		float64(timings.ProjectLockNanoseconds)/1e9, timings.ProjectLockCount,
 		metrics.ConfirmedChargedTokens, metrics.ConservativeChargedTokens, metrics.UnclosedFrozenTokens,
 		metrics.Quota.BudgetTokens, metrics.Quota.FrozenTokens, metrics.Quota.ChargedTokens,
 		metrics.Quota.NetTokens, metrics.Quota.AvailableTokens, metrics.Quota.DebtTokens,
