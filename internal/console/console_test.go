@@ -132,6 +132,9 @@ func TestConsoleAPIRequiresMaintenanceBearer(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("Authorization %q status = %d, want 401", authz, rec.Code)
 		}
+		if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src 'self'") || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("missing API security headers on unauthorized response: %v", rec.Header())
+		}
 	}
 }
 
@@ -144,6 +147,9 @@ func TestOverviewAndModelsNeverLeakSecrets(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d, body %s", path, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src 'self'") || rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("missing API security headers on %s: %v", path, rec.Header())
 		}
 		for _, secret := range []string{"biz-secret", "maint-secret", "upstream-secret-key", "api_key"} {
 			if strings.Contains(rec.Body.String(), secret) {

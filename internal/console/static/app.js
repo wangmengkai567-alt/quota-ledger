@@ -59,6 +59,7 @@
         else if (k === 'onclick') node.addEventListener('click', v);
         else if (k === 'oninput') node.addEventListener('input', v);
         else if (k === 'onchange') node.addEventListener('change', v);
+        else if (k === 'onkeydown') node.addEventListener('keydown', v);
         else if (k === 'value') node.value = v;
         else if (k === 'disabled') node.disabled = true;
         else node.setAttribute(k, String(v));

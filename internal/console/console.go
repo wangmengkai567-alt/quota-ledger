@@ -60,16 +60,28 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><path d="M8 10h16v4H18v10h-4V14H8z" fill="#38bdf8"/></svg>`))
 	})
-	mux.Handle("/console/api/", auth.Bearer(h.cfg.MaintenanceToken, http.HandlerFunc(h.serveAPI)))
+	mux.Handle("/console/api/", withAPIHeaders(auth.Bearer(h.cfg.MaintenanceToken, http.HandlerFunc(h.serveAPI))))
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+func withAPIHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *Handler) staticHandler(name, contentType string) http.Handler {
 	data, err := staticFiles.ReadFile(name)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		setSecurityHeaders(w)
 		w.Header().Set("Cache-Control", "no-cache")
 		if err != nil {
 			http.Error(w, "static asset unavailable", http.StatusInternalServerError)
@@ -121,9 +133,6 @@ func (h *Handler) modelsInfo() []modelInfo {
 }
 
 func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
 	switch {
 	case r.URL.Path == "/console/api/overview":
 		if !requireMethod(w, r, http.MethodGet) {
