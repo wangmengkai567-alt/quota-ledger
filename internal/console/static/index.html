@@ -26,20 +26,7 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
   </svg>
 
-  <div id="login-overlay" class="login-overlay">
-    <form id="login-form" class="login-card" autocomplete="off">
-      <div class="brand-mark login-mark">T</div>
-      <h1>Tally 控制台</h1>
-      <p class="login-sub">Token 配额账本与流式网关管理界面</p>
-      <label class="field-label" for="login-token">维护者令牌（Maintenance Token）</label>
-      <input id="login-token" class="input" type="password" placeholder="请输入 TALLY_MAINTENANCE_TOKEN" required>
-      <div id="login-error" class="inline-alert alert-danger hidden" role="alert"></div>
-      <button type="submit" id="login-submit" class="btn btn-primary btn-block">连接控制台</button>
-      <p class="muted small login-hint">本地开发默认令牌为 <code>maintenance</code>（以 <code>.env</code> 配置为准）。令牌仅保存在当前标签页的 sessionStorage，关闭标签页即清除。界面数据接口全部要求鉴权，浏览器端不会接触业务令牌或上游密钥。</p>
-    </form>
-  </div>
-
-  <div id="app" class="app-shell hidden">
+  <div id="app" class="app-shell">
     <aside id="sidebar" class="sidebar">
       <div class="brand">
         <div class="brand-mark">T</div>
@@ -63,7 +50,6 @@
           <div class="instance-row"><span class="muted">Boot ID</span><code id="side-boot" title="">-</code></div>
         </div>
         <div class="sidebar-actions">
-          <button type="button" id="btn-change-token" class="btn btn-ghost btn-sm" title="更换维护者令牌"><svg class="icon"><use href="#i-key"/></svg>令牌</button>
           <button type="button" id="btn-theme" class="btn btn-ghost btn-sm" title="切换深浅色主题"><svg class="icon"><use href="#i-moon"/></svg>主题</button>
         </div>
       </div>
@@ -79,7 +65,7 @@
           </div>
         </div>
         <div class="topbar-right">
-          <span class="conn-pill" id="conn-pill"><i class="dot dot-green"></i>已连接</span>
+          <span class="conn-pill" id="conn-pill"><i class="dot dot-gray"></i>连接中</span>
           <label class="auto-refresh-label" for="auto-refresh">自动刷新</label>
           <select id="auto-refresh" class="input select-sm">
             <option value="0">关闭</option>
@@ -238,49 +224,56 @@
 
         <section id="view-reconcile" class="view hidden">
           <div class="reconcile-layout">
-            <div class="card">
-              <div class="card-head wrap">
-                <h3>待对账队列</h3>
-                <div class="seg-tabs">
-                  <button type="button" id="rec-tab-uncertain" class="seg-tab active">待对账 <span id="rec-count-uncertain">0</span></button>
-                  <button type="button" id="rec-tab-conservative" class="seg-tab">保守扣减 <span id="rec-count-cons">0</span></button>
-                </div>
+            <div class="card reconcile-queue-card">
+              <div class="card-head"><h3>选择请求</h3></div>
+              <div class="seg-tabs reconcile-tabs">
+                <button type="button" id="rec-tab-uncertain" class="seg-tab active">待对账 <span id="rec-count-uncertain">0</span></button>
+                <button type="button" id="rec-tab-conservative" class="seg-tab">保守扣减 <span id="rec-count-cons">0</span></button>
               </div>
               <div id="reconcile-queue" class="queue-list"></div>
-              <div class="info-note">
-                <strong>对账流程说明</strong>
-                <p>断流或缺少可信用量时请求进入 <code>UNCERTAIN</code> 并保留冻结；超过对账窗口后按预占保守扣减为 <code>CONSERVATIVE_SETTLED</code>。从服务商审计核实逐笔用量后在此导入证据（<code>source</code> 固定为 <code>provider_audit</code>），网关会在同一事务内据实结算或退差/补差。</p>
-                <p class="muted small">提示：可从<a href="#/playground">调试台</a>发起请求后点击「断开连接」构造真实的待对账场景。网关不保存提示词原文，请以服务商侧审计记录核实 token 用量。</p>
-              </div>
+              <details class="disclosure help-disclosure">
+                <summary>对账说明</summary>
+                <div class="disclosure-body info-note">
+                  <p>用量无法确认时会保留冻结，超过对账窗口后按预占扣减。请根据服务商的逐笔审计记录填写实际用量，提交后自动结算或调差。</p>
+                  <p>需要验证流程？在<a href="#/playground">调试台</a>中断开连接即可生成待对账请求。</p>
+                </div>
+              </details>
             </div>
 
-            <div class="card">
+            <div class="card reconcile-form-card">
               <div class="card-head">
-                <h3>导入逐笔审计证据</h3>
-                <button type="button" id="btn-rec-json" class="btn btn-secondary btn-sm">切换 JSON 模式</button>
+                <h3>填写审计结果</h3>
+                <button type="button" id="btn-rec-json" class="btn btn-ghost btn-sm">JSON</button>
               </div>
-              <div id="rec-target" class="rec-target muted">请先从左侧选择一笔请求以载入上下文</div>
+              <div id="rec-target" class="rec-target muted">从左侧选择一笔请求</div>
               <form id="reconcile-form" autocomplete="off">
-                <div id="rec-fields" class="form-grid">
-                  <label class="field span-2"><span>attempt_id *</span><input id="rec-attempt-id" class="input mono" required></label>
-                  <label class="field"><span>provider *</span><input id="rec-provider" class="input" required></label>
-                  <label class="field"><span>provider_account_scope *</span><input id="rec-scope" class="input" required></label>
-                  <label class="field"><span>model *</span><input id="rec-model" class="input" required></label>
-                  <label class="field"><span>provider_request_id *</span><input id="rec-provider-req" class="input mono" placeholder="服务商侧请求 ID" required></label>
-                  <label class="field"><span>source</span><input id="rec-source" class="input" value="provider_audit" readonly></label>
-                  <label class="field">
-                    <span>recorded_at *（RFC3339 时间）</span>
-                    <div class="input-group"><input id="rec-recorded-at" class="input mono" placeholder="2026-12-27T12:00:00Z" required><button type="button" id="btn-rec-now" class="btn btn-ghost btn-sm">此刻</button></div>
-                  </label>
-                  <label class="field"><span>input_tokens *</span><input id="rec-input-tokens" class="input mono" type="number" min="0" step="1" placeholder="审计输入 token" required></label>
-                  <label class="field"><span>output_tokens *</span><input id="rec-output-tokens" class="input mono" type="number" min="0" step="1" placeholder="审计输出 token" required></label>
-                  <label class="field"><span>total_tokens（自动求和）</span><input id="rec-total-tokens" class="input mono" readonly value="0"></label>
+                <div id="rec-fields">
+                  <div class="form-grid evidence-fields">
+                    <label class="field span-2"><span>服务商请求 ID</span><input id="rec-provider-req" class="input mono" placeholder="填写服务商返回的请求 ID" required></label>
+                    <label class="field"><span>输入 Token</span><input id="rec-input-tokens" class="input mono" type="number" min="0" step="1" placeholder="0" required></label>
+                    <label class="field"><span>输出 Token</span><input id="rec-output-tokens" class="input mono" type="number" min="0" step="1" placeholder="0" required></label>
+                  </div>
+                  <label class="token-total"><span>合计 Token</span><input id="rec-total-tokens" class="mono" readonly value="0" tabindex="-1" aria-label="合计 Token"></label>
+                  <details class="disclosure evidence-context">
+                    <summary>请求与时间信息</summary>
+                    <div class="form-grid disclosure-body">
+                      <label class="field span-2"><span>尝试 ID</span><input id="rec-attempt-id" class="input mono" required></label>
+                      <label class="field"><span>服务商</span><input id="rec-provider" class="input" required></label>
+                      <label class="field"><span>账户范围</span><input id="rec-scope" class="input" required></label>
+                      <label class="field"><span>模型</span><input id="rec-model" class="input" required></label>
+                      <label class="field"><span>证据来源</span><input id="rec-source" class="input" value="provider_audit" readonly></label>
+                      <label class="field span-2">
+                        <span>审计时间</span>
+                        <div class="input-group"><input id="rec-recorded-at" class="input mono" placeholder="2026-12-27T12:00:00Z" required><button type="button" id="btn-rec-now" class="btn btn-secondary btn-sm">现在</button></div>
+                      </label>
+                    </div>
+                  </details>
                 </div>
                 <textarea id="rec-json" class="input code-area hidden" rows="13" spellcheck="false"></textarea>
                 <div id="reconcile-result" class="result-box hidden"></div>
                 <div class="form-actions">
-                  <button type="submit" id="rec-submit" class="btn btn-primary" disabled>提交证据并结算</button>
-                  <button type="button" id="rec-open-detail" class="btn btn-secondary" disabled>查看账本详情</button>
+                  <button type="submit" id="rec-submit" class="btn btn-primary" disabled>提交并结算</button>
+                  <button type="button" id="rec-open-detail" class="btn btn-ghost" disabled>查看账本</button>
                 </div>
               </form>
             </div>
@@ -290,85 +283,97 @@
         <section id="view-playground" class="view hidden">
           <div class="playground-layout">
             <form id="pg-form" class="card pg-config" autocomplete="off">
-              <div class="card-head"><h3>请求参数</h3><span class="muted small">真实走网关准入与冻结链路</span></div>
+              <div class="card-head"><h3>发起请求</h3></div>
 
               <label class="field">
-                <span>模型 Model</span>
+                <span>模型</span>
                 <select id="pg-model" class="input"></select>
               </label>
               <div id="pg-model-info" class="model-info"></div>
 
               <div class="messages-head">
-                <span class="field-label">消息 Messages（仅浏览器内存，不落库）</span>
-                <button type="button" id="pg-add-msg" class="btn btn-ghost btn-sm">+ 添加消息</button>
+                <span class="field-label">消息</span>
+                <button type="button" id="pg-add-msg" class="btn btn-ghost btn-sm">添加消息</button>
               </div>
               <div id="pg-messages" class="messages-list"></div>
 
-              <div class="form-grid cols-2">
-                <label class="field"><span>max_completion_tokens</span><input id="pg-max-tokens" class="input mono" type="number" min="1" step="1" placeholder="模型默认值"></label>
-                <label class="field"><span>enable_thinking</span>
-                  <select id="pg-thinking" class="input">
-                    <option value="">默认（不显式指定）</option>
-                    <option value="true">true · 开启思考</option>
-                    <option value="false">false · 关闭思考</option>
-                  </select>
-                </label>
-              </div>
+              <details class="disclosure pg-advanced">
+                <summary>高级设置</summary>
+                <div class="disclosure-body advanced-body">
+                  <div class="form-grid">
+                    <label class="field"><span>输出上限</span><input id="pg-max-tokens" class="input mono" type="number" min="1" step="1" placeholder="模型默认值"></label>
+                    <label class="field"><span>思考模式</span>
+                      <select id="pg-thinking" class="input">
+                        <option value="">跟随模型默认</option>
+                        <option value="true">开启</option>
+                        <option value="false">关闭</option>
+                      </select>
+                    </label>
+                  </div>
 
-              <div class="check-row">
-                <label class="check-label"><input type="checkbox" id="pg-stream" checked> 流式输出（stream）</label>
-                <label class="check-label"><input type="checkbox" id="pg-include-usage" checked> 客户端接收 usage 字段</label>
-              </div>
+                  <div class="check-row">
+                    <label class="check-label"><input type="checkbox" id="pg-stream" checked> 流式输出</label>
+                    <label class="check-label"><input type="checkbox" id="pg-include-usage" checked> 返回用量</label>
+                  </div>
 
-              <div class="field">
-                <span class="field-label">Idempotency-Key（幂等键）</span>
-                <div class="input-group">
-                  <input id="pg-idem" class="input mono" placeholder="建议每个逻辑请求一个 UUID">
-                  <button type="button" id="pg-gen-idem" class="btn btn-secondary btn-sm">新 UUID</button>
+                  <div class="field">
+                    <span class="field-label">幂等键</span>
+                    <div class="input-group">
+                      <input id="pg-idem" class="input mono" placeholder="每个逻辑请求使用一个 UUID">
+                      <button type="button" id="pg-gen-idem" class="btn btn-secondary btn-sm">重新生成</button>
+                    </div>
+                    <div class="muted small">重试同一请求时请保留原幂等键。</div>
+                  </div>
                 </div>
-                <div class="muted small">保留原键再次发送：同内容返回 409、改内容返回 422；遇到 402 余额不足可在修正预算后原键重试。</div>
-              </div>
+              </details>
 
-              <div class="form-actions">
+              <div class="form-actions pg-actions">
                 <button type="submit" id="pg-send" class="btn btn-primary">发送请求</button>
                 <button type="button" id="pg-abort" class="btn btn-danger-outline" disabled>断开连接</button>
-                <button type="button" id="pg-reset-key" class="btn btn-ghost btn-sm">仅重置幂等键</button>
               </div>
             </form>
 
             <div class="pg-right">
-              <div class="card">
+              <div class="card pg-response-card">
                 <div class="card-head wrap">
-                  <div class="pg-meta">
-                    <span id="pg-http-status" class="badge badge-gray">未发送</span>
-                    <span class="muted small mono" id="pg-duration"></span>
-                    <button type="button" id="pg-request-id" class="link-btn mono hidden" title="点击查看账本详情"></button>
+                  <div class="response-title">
+                    <h3>模型响应</h3>
+                    <div class="pg-meta">
+                      <span id="pg-http-status" class="badge badge-gray">未发送</span>
+                      <button type="button" id="pg-request-id" class="link-btn mono hidden" title="查看账本"></button>
+                    </div>
                   </div>
                   <div class="seg-tabs">
-                    <button type="button" id="pg-tab-preview" class="seg-tab active">渲染预览</button>
-                    <button type="button" id="pg-tab-raw" class="seg-tab">原始响应</button>
+                    <button type="button" id="pg-tab-preview" class="seg-tab active">预览</button>
+                    <button type="button" id="pg-tab-raw" class="seg-tab">原始数据</button>
                   </div>
                 </div>
-                <div class="header-chips" id="pg-header-chips"></div>
+                <details id="pg-response-details" class="disclosure response-details hidden">
+                  <summary>响应头</summary>
+                  <div class="header-chips disclosure-body" id="pg-header-chips"></div>
+                </details>
                 <div id="pg-error" class="inline-alert alert-danger hidden" role="alert"></div>
                 <div id="pg-preview" class="pg-output">
                   <div id="pg-reasoning-wrap" class="reasoning-box hidden">
-                    <div class="reasoning-label">思考过程 · reasoning_content</div>
+                    <div class="reasoning-label">思考过程</div>
                     <div id="pg-reasoning" class="pre-wrap"></div>
                   </div>
-                  <div id="pg-content" class="pre-wrap content-box muted">发送一条消息以查看模型输出…</div>
-                  <div id="pg-usage-line" class="muted small mono usage-line"></div>
+                  <div id="pg-content" class="pre-wrap content-box muted">模型回复将显示在这里</div>
+                  <div class="response-metrics muted small mono">
+                    <span id="pg-duration"></span>
+                    <span id="pg-usage-line"></span>
+                  </div>
                 </div>
                 <pre id="pg-raw" class="code-area raw-box hidden"></pre>
               </div>
 
               <div class="card pg-ledger-card">
                 <div class="card-head">
-                  <h3>实时账务追踪</h3>
-                  <button type="button" id="pg-refresh-ledger" class="btn btn-ghost btn-sm" disabled>刷新账本</button>
+                  <h3>账务状态</h3>
+                  <button type="button" id="pg-refresh-ledger" class="btn btn-ghost btn-sm" disabled>刷新</button>
                 </div>
-                <div id="pg-ledger-box" class="pg-ledger-box muted">发送请求后自动跟踪预占冻结、结算或待对账状态。</div>
-                <button type="button" id="pg-goto-reconcile" class="btn btn-primary btn-sm hidden">前往对账中心处理 <svg class="icon"><use href="#i-arrow"/></svg></button>
+                <div id="pg-ledger-box" class="pg-ledger-box muted">发送后显示预占与结算结果</div>
+                <button type="button" id="pg-goto-reconcile" class="btn btn-primary btn-sm hidden">处理对账 <svg class="icon"><use href="#i-arrow"/></svg></button>
               </div>
             </div>
           </div>

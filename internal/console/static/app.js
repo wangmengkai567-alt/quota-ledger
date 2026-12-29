@@ -1,7 +1,6 @@
 (function () {
   'use strict';
 
-  const TOKEN_KEY = 'tally_console_maintenance_token';
   const THEME_KEY = 'tally_console_theme';
 
   const STATUS_ORDER = ['RESERVED', 'IN_FLIGHT', 'UNCERTAIN', 'CONSERVATIVE_SETTLED', 'SETTLED', 'RELEASED'];
@@ -19,13 +18,13 @@
   };
   const PAGE_META = {
     overview: ['总览看板', '预算冻结、净扣与实例账务状态实时总览'],
-    ledger: ['请求账本', '检索逐笔请求账务状态、预占实耗与追加流水（不记录提示词原文）'],
-    reconcile: ['对账中心', '为用量未知或保守扣减的请求导入服务商逐笔审计证据'],
-    playground: ['调试台', '直接经网关发起调用，实时观察配额冻结、结算与幂等行为'],
+    ledger: ['请求账本', '查询请求状态、预占、实耗与账务流水'],
+    reconcile: ['对账中心', '选择请求并录入服务商审计用量'],
+    playground: ['调试台', '发送测试请求并查看响应和账务结果'],
   };
 
   const state = {
-    token: sessionStorage.getItem(TOKEN_KEY) || '',
+    sessionRecovery: false,
     view: 'overview',
     models: [],
     overview: null,
@@ -96,7 +95,7 @@
 
   function statusBadge(status) {
     const meta = STATUS_META[status] || { label: status, cls: 'badge-gray' };
-    return badge(meta.label + ' · ' + status, meta.cls);
+    return h('span', { class: 'badge ' + meta.cls, text: meta.label, title: status });
   }
 
   function clientBadge(result) {
@@ -171,7 +170,7 @@
 
   async function requestJSON(path, options) {
     const opts = options || {};
-    const headers = Object.assign({ Authorization: 'Bearer ' + state.token }, opts.headers || {});
+    const headers = Object.assign({}, opts.headers || {});
     if (opts.body !== undefined && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
     let resp;
     try {
@@ -183,9 +182,7 @@
     const text = await resp.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (_) { data = { error: { message: text || ('HTTP ' + resp.status) } }; }
-    if (resp.status === 401) {
-      handleUnauthorized('维护者令牌无效或已变更，请重新输入令牌');
-    }
+    if (resp.status === 401) handleSessionExpired();
     return { ok: resp.ok, status: resp.status, headers: resp.headers, data };
   }
 
@@ -197,34 +194,20 @@
     return 'HTTP ' + result.status;
   }
 
-  function handleUnauthorized(message) {
-    state.token = '';
-    sessionStorage.removeItem(TOKEN_KEY);
+  function handleSessionExpired() {
+    if (state.sessionRecovery) return;
+    state.sessionRecovery = true;
     stopPlaygroundLedgerPoll();
     if (state.pg.abort) state.pg.abort.abort();
     closeDrawer();
-    $('app').classList.add('hidden');
-    $('login-overlay').classList.remove('hidden');
-    const errBox = $('login-error');
-    if (message) {
-      errBox.textContent = message;
-      errBox.classList.remove('hidden');
-    }
-    $('login-token').focus();
+    location.replace('/');
   }
 
-  async function connectWithToken(token) {
-    state.token = token;
+  async function connectConsole() {
     const result = await requestJSON('/console/api/overview');
-    if (!result.ok) {
-      state.token = '';
-      throw new Error(result.status === 401 ? '令牌校验失败（401）：请确认输入的是维护者令牌而非业务令牌' : errorMessage(result));
-    }
-    sessionStorage.setItem(TOKEN_KEY, token);
+    if (!result.ok) throw new Error(errorMessage(result));
+    state.sessionRecovery = false;
     state.overview = result.data;
-    $('login-error').classList.add('hidden');
-    $('login-overlay').classList.add('hidden');
-    $('app').classList.remove('hidden');
     populateModelSelects();
     renderOverview(result.data);
     routeFromHash(true);
@@ -265,14 +248,14 @@
       const current = filterSel.value;
       clear(filterSel);
       filterSel.appendChild(h('option', { value: '', text: '全部模型' }));
-      models.forEach((m) => filterSel.appendChild(h('option', { value: m.name, text: m.name + ' (' + m.provider + ')' })));
+      models.forEach((m) => filterSel.appendChild(h('option', { value: m.name, text: m.name + ' · ' + m.provider })));
       filterSel.value = current;
       filterSel.dataset.sig = sig;
     }
     const pgSel = $('pg-model');
     if (pgSel.dataset.sig !== sig) {
       clear(pgSel);
-      models.forEach((m) => pgSel.appendChild(h('option', { value: m.name, text: m.name + ' — ' + m.provider + (m.available ? '' : '（未配置凭证）') })));
+      models.forEach((m) => pgSel.appendChild(h('option', { value: m.name, text: m.name + (m.available ? '' : ' · 未配置') })));
       const mock = models.find((m) => m.name === 'mock-qwen');
       if (mock) pgSel.value = mock.name;
       pgSel.dataset.sig = sig;
@@ -630,17 +613,17 @@
       onclick: () => selectReconcileItem(item.request_id),
       onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectReconcileItem(item.request_id); } },
     },
-      h('div', { class: 'queue-item-top' }, badge(item.model, 'badge-blue'), h('span', { class: 'mono small', text: item.request_id.slice(0, 13) + '…' })),
+      h('div', { class: 'queue-item-top' },
+        h('span', { class: 'queue-item-model', text: item.model }),
+        h('span', { class: 'mono small muted', text: item.request_id.slice(0, 8) + '…', title: item.request_id })
+      ),
       h('div', { class: 'queue-item-mid' },
         h('span', { text: '预占 ' + fmtNum(item.reserved_tokens) + ' · 已扣 ' + fmtNum(item.charged_tokens) }),
-        h('span', { text: item.reconcile_deadline ? '对账截止 ' + fmtTime(item.reconcile_deadline) : '已超窗口 / 可迟到调差' })
+        h('span', { text: relTime(item.created_at), title: fmtTime(item.created_at) })
       ),
-      h('div', { class: 'queue-item-mid muted small' },
-        h('span', { text: item.provider + ' · ' + item.client_result }),
-        h('span', { text: fmtTime(item.created_at) + '（' + relTime(item.created_at) + '）' })
-      )
+      h('div', { class: 'queue-item-deadline muted small', text: item.reconcile_deadline ? '截止 ' + fmtTime(item.reconcile_deadline) : '可导入迟到证据' })
     ));
-    setChildren('reconcile-queue', list.length ? list : h('div', { class: 'empty-state', text: tab === 'UNCERTAIN' ? '当前没有 UNCERTAIN（待对账）请求' : '当前没有保守扣减的请求' }));
+    setChildren('reconcile-queue', list.length ? list : h('div', { class: 'empty-state', text: tab === 'UNCERTAIN' ? '暂无待对账请求' : '暂无保守扣减请求' }));
   }
 
   function setRecTab(tab) {
@@ -686,14 +669,18 @@
     const box = $('rec-target');
     clear(box);
     if (!state.recView) {
-      box.textContent = '请先从左侧选择一笔请求以载入上下文';
+      box.textContent = '从左侧选择一笔请求';
       return;
     }
     const v = state.recView;
+    box.classList.remove('muted');
     appendChild(box, [
-      h('div', null, [statusBadge(v.accounting_status), ' ', clientBadge(v.client_result)]),
-      h('div', { class: 'small' }, h('code', { text: v.request_id })),
-      h('div', { class: 'muted small', text: '预占 ' + fmtNum(v.reservation.reserved_tokens) + ' tokens · 当前净扣 ' + fmtNum(v.charged_tokens) + ' tokens · 账户范围 ' + v.provider_account_scope }),
+      h('div', { class: 'rec-target-head' }, [h('strong', { text: v.model }), statusBadge(v.accounting_status)]),
+      h('div', { class: 'small mono muted', text: v.request_id }),
+      h('div', { class: 'rec-target-numbers' }, [
+        h('span', null, '预占 ', h('strong', { class: 'mono', text: fmtNum(v.reservation.reserved_tokens) })),
+        h('span', null, '已扣 ', h('strong', { class: 'mono', text: fmtNum(v.charged_tokens) })),
+      ]),
     ]);
   }
 
@@ -726,7 +713,7 @@
       $('rec-json').value = JSON.stringify(buildEvidenceObject(), null, 2);
       $('rec-fields').classList.add('hidden');
       $('rec-json').classList.remove('hidden');
-      $('btn-rec-json').textContent = '切换表单模式';
+      $('btn-rec-json').textContent = '表单';
       state.recJsonMode = true;
     } else {
       try {
@@ -746,7 +733,7 @@
       }
       $('rec-json').classList.add('hidden');
       $('rec-fields').classList.remove('hidden');
-      $('btn-rec-json').textContent = '切换 JSON 模式';
+      $('btn-rec-json').textContent = 'JSON';
       state.recJsonMode = false;
     }
   }
@@ -770,7 +757,7 @@
         return;
       }
     } else if ($('rec-input-tokens').value.trim() === '' || $('rec-output-tokens').value.trim() === '') {
-      showRecResult(false, '请填写 input_tokens 与 output_tokens（非负整数）');
+      showRecResult(false, '请填写输入与输出 Token，数值必须是非负整数');
       return;
     } else if (!Number.isInteger(evidence.input_tokens) || !Number.isInteger(evidence.output_tokens) || evidence.input_tokens < 0 || evidence.output_tokens < 0) {
       showRecResult(false, 'input_tokens 与 output_tokens 必须为非负整数');
@@ -783,9 +770,9 @@
       method: 'POST', body: JSON.stringify(evidence),
     });
     btn.disabled = false;
-    btn.textContent = '提交证据并结算';
+    btn.textContent = '提交并结算';
     if (!res.ok) {
-      showRecResult(false, '导入被拒绝（HTTP ' + res.status + '）：' + errorMessage(res));
+      showRecResult(false, '导入被拒绝，HTTP ' + res.status + '：' + errorMessage(res));
       return;
     }
     showRecResult(true, res.data, state.recView);
@@ -814,14 +801,14 @@
     const priorReserved = priorView ? priorView.reservation.reserved_tokens : 0;
     const deltaValue = wasConservative ? (payload.adjustment_tokens || 0) : payload.charged_tokens - priorReserved;
     let explain = '实扣与先前扣减一致，无调差。';
-    if (payload.duplicate) explain = '相同证据已存在（幂等返回），未重复记账。';
+    if (payload.duplicate) explain = '相同证据已存在，未重复记账。';
     else if (wasConservative) {
       explain = deltaValue < 0 ? '保守扣减高于审计实耗，已向预算退回 ' + fmtNum(-deltaValue) + ' tokens。'
         : deltaValue > 0 ? '审计实耗高于保守扣减，已补扣 ' + fmtNum(deltaValue) + ' tokens。' : '实扣与保守扣减一致，无调差。';
     } else {
       const frozen = priorReserved;
-      explain = '已释放全部预占冻结 ' + fmtNum(frozen) + ' tokens，并按审计用量净扣 ' + fmtNum(payload.charged_tokens) + ' tokens' +
-        (deltaValue < 0 ? '（较预占少扣 ' + fmtNum(-deltaValue) + '）' : deltaValue > 0 ? '（较预占多扣 ' + fmtNum(deltaValue) + '）' : '（与预占一致）') + '。';
+      explain = '已释放全部预占冻结 ' + fmtNum(frozen) + ' tokens，并按审计用量净扣 ' + fmtNum(payload.charged_tokens) + ' tokens。' +
+        (deltaValue < 0 ? '较预占少扣 ' + fmtNum(-deltaValue) + ' tokens。' : deltaValue > 0 ? '较预占多扣 ' + fmtNum(deltaValue) + ' tokens。' : '实扣与预占一致。');
     }
     appendChild(box, [
       h('div', { class: 'result-title', text: payload.duplicate ? '重复证据已识别' : '证据采纳并结算完成' }),
@@ -851,30 +838,40 @@
     const box = $('pg-model-info');
     clear(box);
     if (!model) return;
+    box.title = '输入余量 ' + model.input_margin_tokens + ' · 输出余量 ' + model.output_margin_tokens;
     appendChild(box, [
-      badge('上游 ' + model.provider, model.provider === 'mock' ? 'badge-green' : 'badge-blue'),
-      model.available ? badge('凭证已配置', 'badge-green') : badge('未配置上游凭证（将返回 503，不冻结配额）', 'badge-amber'),
-      h('span', { text: '默认输出上限 ' + fmtNum(model.default_output_tokens) + ' · 最大 ' + fmtNum(model.max_output_tokens) + ' · 输入余量 ' + model.input_margin_tokens + ' · 输出余量 ' + model.output_margin_tokens }),
+      badge(model.provider, model.provider === 'mock' ? 'badge-green' : 'badge-blue'),
+      h('span', { class: model.available ? 'model-ready' : 'model-unavailable', text: model.available ? '可用' : '未配置凭证', title: model.available ? '' : '调用将返回 503，不会冻结配额' }),
+      h('span', { class: 'model-limit', text: '默认输出 ' + fmtNum(model.default_output_tokens) + ' · 上限 ' + fmtNum(model.max_output_tokens) }),
     ]);
     $('pg-max-tokens').placeholder = '默认 ' + model.default_output_tokens;
   }
 
   function addMessageRow(role, content) {
     const row = h('div', { class: 'msg-row' });
-    const sel = h('select', { class: 'input select-sm' });
+    const sel = h('select', { class: 'input select-sm', 'aria-label': '消息角色' });
     ['user', 'system', 'assistant'].forEach((r) => sel.appendChild(h('option', { value: r, text: r })));
     sel.value = role || 'user';
-    const ta = h('textarea', { class: 'input', placeholder: '输入消息内容…', text: content || '' });
+    const ta = h('textarea', { class: 'input', placeholder: '输入消息内容', text: content || '' });
     const removeBtn = h('button', {
-      type: 'button', class: 'btn btn-ghost btn-sm', text: '移除',
+      type: 'button', class: 'btn btn-ghost btn-sm msg-remove', text: '移除',
       onclick: () => {
-        if ($('pg-messages').children.length <= 1) { toast('至少保留一条消息', 'warn'); return; }
         row.remove();
+        updateMessageRows();
       },
     });
     row.appendChild(h('div', { class: 'msg-row-head' }, sel, removeBtn));
     row.appendChild(ta);
     $('pg-messages').appendChild(row);
+    updateMessageRows();
+  }
+
+  function updateMessageRows() {
+    const rows = document.querySelectorAll('#pg-messages .msg-row');
+    rows.forEach((row) => {
+      row.querySelector('.msg-remove').classList.toggle('hidden', rows.length === 1);
+      row.querySelector('textarea').rows = rows.length === 1 ? 8 : 4;
+    });
   }
 
   function collectPgBody() {
@@ -900,6 +897,7 @@
     $('pg-tab-raw').classList.toggle('active', rawMode);
     $('pg-preview').classList.toggle('hidden', rawMode);
     $('pg-raw').classList.toggle('hidden', !rawMode);
+    $('pg-response-details').classList.toggle('hidden', !rawMode || !$('pg-header-chips').children.length);
   }
 
   function resetPgOutput() {
@@ -948,11 +946,11 @@
     try {
       const resp = await fetch('/console/api/chat/completions', {
         method: 'POST',
-        headers: Object.assign({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token }, headers),
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      if (resp.status === 401) handleUnauthorized('维护者令牌无效，请重新登录');
+      if (resp.status === 401) handleSessionExpired();
 
       const reqId = resp.headers.get('X-Request-Id');
       state.pg.reqId = reqId;
@@ -1078,7 +1076,7 @@
     if (eventLines.length) processEvent(eventLines.join('\n'));
     $('pg-duration').textContent = ($('pg-duration').textContent ? $('pg-duration').textContent + ' · ' : '') + '总计 ' + Math.round(performance.now() - started) + ' ms · SSE 事件 ' + state.pg.events;
     if (!state.pg.raw) {
-      state.pg.raw = '（流式连接结束，未收到 data 事件）';
+      state.pg.raw = '流式连接结束，未收到 data 事件';
       $('pg-raw').textContent = state.pg.raw;
     }
   }
@@ -1090,12 +1088,12 @@
     $('pg-raw').textContent = state.pg.raw;
     if (obj && obj.error) {
       const typeInfo = obj.error.type || obj.error.code || '';
-      showPgError('HTTP ' + status + (typeInfo ? ' [' + typeInfo + '] ' : ' ') + '：' + (obj.error.message || JSON.stringify(obj.error)) + (obj.retryable === false ? '（网关标记 retryable=false，请勿盲目重试）' : ''));
-      $('pg-content').textContent = '（本次请求未产生新的模型响应）';
+      showPgError('HTTP ' + status + (typeInfo ? ' [' + typeInfo + '] ' : ' ') + '：' + (obj.error.message || JSON.stringify(obj.error)) + (obj.retryable === false ? '。网关标记 retryable=false，请勿盲目重试' : ''));
+      $('pg-content').textContent = '本次请求未产生新的模型响应';
       if (obj.request_id) {
         state.pg.reqId = obj.request_id;
         const reqBtn = $('pg-request-id');
-        reqBtn.textContent = '原账本 ' + obj.request_id.slice(0, 8) + '…（点击查看）';
+        reqBtn.textContent = '原账本 ' + obj.request_id.slice(0, 8) + '…';
         reqBtn.classList.remove('hidden');
         $('pg-refresh-ledger').disabled = false;
         loadPgLedgerOnce(obj.request_id);
@@ -1130,7 +1128,7 @@
       $('pg-reasoning').textContent = state.pg.reasoning;
     }
     const contentEl = $('pg-content');
-    contentEl.textContent = state.pg.content || (state.pg.reasoning ? '（思考阶段尚无正文输出）' : '（未收到正文内容）');
+    contentEl.textContent = state.pg.content || (state.pg.reasoning ? '思考阶段尚无正文输出' : '未收到正文内容');
     contentEl.classList.toggle('muted', !state.pg.content);
     if (!state.pg.usageText) {
       $('pg-usage-line').textContent = '已接收 SSE 事件 ' + state.pg.events + ' 个';
@@ -1179,7 +1177,7 @@
     if (!res.ok) {
       if (res.status === 404) {
         state.pg.pollNotFound = true;
-        setChildren('pg-ledger-box', h('div', { class: 'muted small', text: '该请求未写入账本：在预占准入前即被网关拒绝（如余额不足 402、模型未配置 503 或参数非法 400），未冻结任何配额。重复请求 409/422 请查看其返回的原 Request ID。' }));
+        setChildren('pg-ledger-box', h('div', { class: 'muted small', text: '网关在预占前拒绝了请求，未写入账本，也未冻结配额。请检查参数、模型配置和余额。重复请求请查看原 Request ID。' }));
       } else {
         setChildren('pg-ledger-box', h('div', { class: 'muted small', text: '读取账本失败：' + errorMessage(res) }));
       }
@@ -1224,28 +1222,8 @@
   }
 
   function bindEvents() {
-    $('login-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const token = $('login-token').value.trim();
-      if (!token) return;
-      const btn = $('login-submit');
-      btn.disabled = true;
-      btn.textContent = '连接中…';
-      try {
-        await connectWithToken(token);
-        $('login-token').value = '';
-        toast('已连接 Tally 控制台', 'success');
-      } catch (err) {
-        $('login-error').textContent = err.message;
-        $('login-error').classList.remove('hidden');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '连接控制台';
-      }
-    });
-
     document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => navigate(btn.dataset.nav)));
-    window.addEventListener('hashchange', () => { if (state.token) routeFromHash(false); });
+    window.addEventListener('hashchange', () => routeFromHash(false));
 
     $('btn-theme').addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -1255,7 +1233,6 @@
     const savedTheme = localStorage.getItem(THEME_KEY);
     if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
 
-    $('btn-change-token').addEventListener('click', () => handleUnauthorized('请重新输入维护者令牌'));
     $('btn-menu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
     $('btn-refresh').addEventListener('click', () => refreshCurrentView(false));
 
@@ -1291,7 +1268,6 @@
     $('pg-model').addEventListener('change', renderPgModelInfo);
     $('pg-add-msg').addEventListener('click', () => addMessageRow('user', ''));
     $('pg-gen-idem').addEventListener('click', () => { $('pg-idem').value = uuid(); toast('已生成新的幂等键'); });
-    $('pg-reset-key').addEventListener('click', () => { $('pg-idem').value = uuid(); toast('幂等键已重置，下一次将是全新逻辑调用'); });
     $('pg-form').addEventListener('submit', sendPlayground);
     $('pg-abort').addEventListener('click', () => { if (state.pg.abort) state.pg.abort.abort(); });
     $('pg-tab-preview').addEventListener('click', () => setPgRawMode(false));
@@ -1318,7 +1294,6 @@
   }
 
   function refreshCurrentView(silent) {
-    if (!state.token) return;
     if (state.view === 'overview') loadOverview(silent);
     else if (state.view === 'ledger') loadLedger(silent);
     else if (state.view === 'reconcile') loadReconcileQueue(silent);
@@ -1327,7 +1302,7 @@
   }
 
   function tick() {
-    if (!state.token || document.hidden) return;
+    if (document.hidden) return;
     const interval = Number($('auto-refresh').value) || 0;
     const now = Date.now();
     if (interval > 0) {
@@ -1344,7 +1319,8 @@
   $('pg-idem').value = uuid();
   bindEvents();
 
-  if (state.token) {
-    connectWithToken(state.token).catch(() => { handleUnauthorized(''); });
-  }
+  connectConsole().catch((err) => {
+    setChildren('conn-pill', [h('i', { class: 'dot dot-red' }), '连接失败']);
+    toast('无法连接控制台：' + err.message, 'error');
+  });
 })();

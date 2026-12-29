@@ -38,21 +38,26 @@ type Gateway interface {
 }
 
 type Handler struct {
-	cfg     config.Config
-	store   Store
-	gateway Gateway
-	logger  *slog.Logger
+	cfg      config.Config
+	store    Store
+	gateway  Gateway
+	logger   *slog.Logger
+	sessions *browserSessions
 }
 
 func New(cfg config.Config, store Store, gateway Gateway, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handler{cfg: cfg, store: store, gateway: gateway, logger: logger}
+	return &Handler{cfg: cfg, store: store, gateway: gateway, logger: logger, sessions: newBrowserSessions()}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /{$}", h.staticHandler("static/index.html", "text/html; charset=utf-8"))
+	index := h.staticHandler("static/index.html", "text/html; charset=utf-8")
+	mux.Handle("GET /{$}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.sessions.issue(w, r)
+		index.ServeHTTP(w, r)
+	}))
 	mux.Handle("GET /static/app.css", h.staticHandler("static/app.css", "text/css; charset=utf-8"))
 	mux.Handle("GET /static/app.js", h.staticHandler("static/app.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /favicon.svg", func(w http.ResponseWriter, _ *http.Request) {
@@ -60,7 +65,18 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><path d="M8 10h16v4H18v10h-4V14H8z" fill="#38bdf8"/></svg>`))
 	})
-	mux.Handle("/console/api/", withAPIHeaders(auth.Bearer(h.cfg.MaintenanceToken, http.HandlerFunc(h.serveAPI))))
+	bearer := auth.Bearer(h.cfg.MaintenanceToken, http.HandlerFunc(h.serveAPI))
+	mux.Handle("/console/api/", withAPIHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.sessions.valid(r) {
+			if !trustedConsoleRequest(r) {
+				writeError(w, http.StatusForbidden, "browser_request_untrusted", "cross-site or untrusted console request")
+				return
+			}
+			h.serveAPI(w, r)
+			return
+		}
+		bearer.ServeHTTP(w, r)
+	})))
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {
@@ -83,6 +99,9 @@ func (h *Handler) staticHandler(name, contentType string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
 		w.Header().Set("Cache-Control", "no-cache")
+		if name == "static/index.html" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if err != nil {
 			http.Error(w, "static asset unavailable", http.StatusInternalServerError)
 			return
